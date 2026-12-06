@@ -94,8 +94,9 @@ ADR before any of it is built. The tester's report opens `GATE: green` or
 human runs `codex login`) · 4 timeout · 5 no verdict. Owner ≠ verifier now also means
 vendor ≠ vendor. When KASPER judges a question contested (the trigger in the skill's step 3),
 `python3 "$HOME/.claude/scripts/debate.py" architect --brief <file> --out <file>`
-([debate.py](scripts/debate.py), prompts in [debate/](debate/)) runs a Claude +
-Codex debate — propose → anonymised critique → Fable judge — and hands KASPER one report; the
+([debate.py](scripts/debate.py), prompts in [debate/](debate/)) runs a Claude + Codex +
+Antigravity debate (`agy` proposes, never judges, and is not sandboxed —
+[boundaries](rules/boundaries.md)) — propose → anonymised critique → Fable judge — and hands KASPER one report; the
 architect agent then authors `docs/design/` from it and the arch-reviewer seat judges as before.
 
 ## Skills ([skills/](skills/))
@@ -154,7 +155,10 @@ the project's own `.claude/scripts/<name>.py` runs instead only in the source re
 ## Where things are
 
 Everything above lives beside this file, under `~/.claude/` — the Codex seat prompts in
-`codex/` and the debate prompts in `debate/` among them. The source of truth is the
+`codex/` and the debate prompts in `debate/` among them. [AGENTS.md](AGENTS.md) is the
+tool-neutral digest of the rules; `install.py` also renders it into `~/.codex/AGENTS.md`
+and the Antigravity plugin `~/.gemini/config/plugins/kasper/` — its only writes outside this
+home. The source of truth is the
 kasper-orchestrator repo — the project's only home. Its decision record lives in the clone's
 local, git-excluded `docs/adr/`: the hook excludes `docs/adr/` unless the repo is private, and a
 checkpoint stages ADRs only where the exclude file lacks the entry. Change the config there

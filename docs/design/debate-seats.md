@@ -3,10 +3,11 @@
 - **Status:** built 2026-10-14 (task 016). Proposed and revised the same day on the human's
   decisions and the arch-reviewer's findings, then amended at build to match the code
   (`.claude/scripts/debate.py`): the roster, the isolation value, and the developer's accepted
-  deviations
+  deviations. Amended 2026-12-06 (task 029): Antigravity (`agy`) joins as a third vendor —
+  proposer and critic, never judge; its seat is specified in [agy-vendor.md](agy-vendor.md)
 - **ADR:** [ADR-0014](../adr/0014-debate-seats.md) (accepted)
-- **Scope:** `researcher` and `architect` only; Claude and Codex only; a seam for a third
-  vendor is named, not built
+- **Scope:** `researcher` and `architect` only; Claude, Codex and (since task 029)
+  Antigravity `agy`, which proposes and critiques but never judges
 
 ## What and why
 
@@ -47,6 +48,9 @@ The first draft's open questions were put to the human; the answers are now part
    the lower GPT-6 tiers are not served on the Codex sign-in this setup uses (HTTP 400); only the
    top tier answers. The one-top-plus-two-cheap split stays available as
    an explicit `--seat` roster wherever a Codex sign-in serves those ids.
+   **Amended 2026-12-06 (the human, task 029):** the default proposers are
+   `codex:gpt-6-astra`, `agy:gemini-4-neon-high` and two `claude:sonnet`; the judge stays
+   `claude:fable`.
 4. **Rollout:** `architect` first.
 5. **Spend guard:** no per-debate permission prompt; `--max-calls` and the task-doc line.
 6. **Claude seat settings:** the saved sign-in (non-`--bare`) with limited settings. **Hook
@@ -61,11 +65,11 @@ The first draft's open questions were put to the human; the answers are now part
 |---|---|---|
 | **Orchestration locus** | One script, `.claude/scripts/debate.py`, runs every call headless and hands KASPER one report — the `codex_seat.py` shape. Claude seats are `claude -p` calls on the CLI's saved sign-in. | KASPER driving rounds with batched Agent spawns and seat calls: at best three fan-out turns, but every proposal and critique (tens of thousands of tokens) lands in KASPER's context and is re-read on every later turn of the session; the script lets only the header and digest in. `claude --bare -p`: skips hooks but needs an API key — metered spend, the cost ADR-0009 removed. |
 | **Protocol** | Three fixed phases: propose (every proposer, independently, same brief) → critique (every surviving proposer reads all proposals, anonymised) → judge (one seat writes the answer with dissent recorded). Calls = 2·P + 1. No loop. | Open-ended rounds: no evidence they help; unbounded cost. Propose → judge only: the comparison arm of the measurement, not the default. |
-| **Judge** | Never proposes; `claude:fable`. For an `architect` debate a Codex judge is refused (exit 2): the arch-reviewer is Codex, and the author of the final answer must not share its vendor. | Codex judge: collides with the Codex reviewer. Judge also proposes: a judge grading its own entry. |
-| **Roster** | `codex:gpt-6-astra` ×1, `claude:sonnet` ×3 (amended at build, decision 3); judge `claude:fable`. `--seat vendor:model` (repeatable) replaces the proposer list; `--judge vendor:model` replaces the judge. | A roster file or env config: a knob nobody asked for. |
-| **Third vendor seam** | One `dict[str, Callable]` from vendor name to an argv-building function (`claude_argv`, `codex_argv`), plus one readiness function per vendor. Adding a vendor is one function and one entry. | A `Protocol`/ABC per vendor: single-implementation abstraction × 2. A universal wrapper CLI: a new dependency between KASPER and both vendors it already drives directly. |
+| **Judge** | Never proposes; `claude:fable`. For an `architect` debate a Codex judge is refused (exit 2): the arch-reviewer is Codex, and the author of the final answer must not share its vendor. An `agy` judge is refused for both roles (exit 2): its seat is read-only by deny rules alone (task 029). | Codex judge: collides with the Codex reviewer. Judge also proposes: a judge grading its own entry. |
+| **Roster** | `codex:gpt-6-astra` ×1, `agy:gemini-4-neon-high` ×1, `claude:sonnet` ×2 (amended 2026-12-06, decision 3); judge `claude:fable`. `--seat vendor:model` (repeatable) replaces the proposer list; `--judge vendor:model` replaces the judge. | A roster file or env config: a knob nobody asked for. |
+| **Vendor seam** (used for the third vendor, task 029) | `VENDOR_ARGV`, one `dict[str, Callable]` from vendor name to an argv-building function (`claude_argv`, `codex_argv`, `agy_argv`), plus one `READINESS_ARGS` entry per vendor. A vendor that frames its stdin or extracts its answer from a transcript adds an entry to `STDIN_FRAMES` / `RESPONSE_EXTRACTORS`; one whose own deadline has an exit code, to `TIMEOUT_EXITS`. | A `Protocol`/ABC per vendor: single-implementation abstraction × 2. A universal wrapper CLI: a new dependency between KASPER and both vendors it already drives directly. |
 | **Inputs / outputs** | Brief in the seat-brief style; outputs under `<out>.d/`; fixed header lines the script (not a model) writes, on every path that passed pre-flight. | Letting the judge write the headers: `codex_seat.py` already learned that a seat's formatting is not a verdict (`read_gate_verdict`). |
-| **Sandbox** | Read-only for both roles: Codex `--sandbox read-only` with `features.multi_agent=false`; Claude `--permission-mode dontAsk --tools <read-only list> --setting-sources <isolated>` — no `Bash`, `Write`, `Edit`, or `Agent` — and a hook canary around every Claude call. | A write-enabled judge: decided against (decision 1). Accepting hook residue as a fallback: a hook (`project_dirs.py`) writes outside scratch — an envelope violation, not residue. |
+| **Sandbox** | Read-only for both roles: Codex `--sandbox read-only` with `features.multi_agent=false`; Claude `--permission-mode dontAsk --tools <read-only list> --setting-sources <isolated>` — no `Bash`, `Write`, `Edit`, or `Agent` — and a hook canary around every Claude call. `agy` (task 029): **not sandboxed** — read-only by its own `--settings` denies only, with web search and its subagents left on (the human's accepted risk; [agy-vendor.md](agy-vendor.md)). | A write-enabled judge: decided against (decision 1). Accepting hook residue as a fallback: a hook (`project_dirs.py`) writes outside scratch — an envelope violation, not residue. |
 | **Concurrency** | One sequential lane per vendor; lanes run concurrently. Every subprocess in its own process group, killed as a group on timeout. | Fully parallel: every seat of a vendor bursts into that vendor's shared rate pool at once. `subprocess.run(timeout=…)`: kills the shim, not the node process behind it. |
 | **Rollout** | `architect` first (decision 4): both CLIs already read a repository read-only. `researcher` once Codex web search in `exec` is confirmed. | `researcher` first: `codex exec --help` shows no web-search flag on this machine. |
 
@@ -73,7 +77,7 @@ The first draft's open questions were put to the human; the answers are now part
 
 | Path | Change |
 |---|---|
-| `.claude/scripts/debate.py` | **New.** The whole mechanism, functions only (listed below). Imports `NO_SUBAGENTS`, `RUN_LOG_SUFFIX`, `describe_argv` from the sibling `codex_seat.py` — the sibling import `permission_recorder.py` already does from `bash_permission_gate` (`permission_recorder.py:32`). It does **not** reuse `codex_seat.is_logged_in` (`codex_seat.py:195`), which launches the bare head `"codex"` with no resolved path; readiness here goes through the resolved executable (§Windows). |
+| `.claude/scripts/debate.py` | **New.** The whole mechanism, functions only (listed below). Imports `NO_SUBAGENTS`, `RUN_LOG_SUFFIX`, `describe_argv` (and, since, `kill_and_wait`, `launch`, `resolve_executables`) from the sibling `codex_seat.py` — the sibling import `permission_recorder.py` already does from `bash_permission_gate` (`permission_recorder.py:32`). It does **not** reuse `codex_seat.is_logged_in` (`codex_seat.py:195`), which then launched the bare head `"codex"` with no resolved path (since fixed); readiness here goes through the resolved executable (§Windows). |
 | `.claude/debate/propose.md`, `critique.md`, `judge.md` | **New.** Phase contracts, vendor-neutral: what to produce and the exact mandatory headings (§Validation) the next phase and the script parse. |
 | `.claude/debate/researcher.md`, `architect.md` | **New.** The role's discipline for a debate seat, distilled from `.claude/agents/researcher.md` §Method/§Output format and `.claude/agents/architect.md` §Standards. Not the agent files themselves — those carry Agent-tool turn discipline and file-writing a read-only seat has no use for. |
 | `install.py` `OWNED_PATHS` (line 53) | **Change.** Add `"debate"` so the prompts install to `~/.claude/debate/` like `codex/`. A ninth owned path, as ADR-0009's first amendment added the eighth. |
@@ -94,17 +98,21 @@ Status      = Literal["complete", "degraded", "failed"]
 Seat        = NamedTuple(vendor: str, model: str, label: str)        # label "A".."Z", roster order
 CallResult  = NamedTuple(outcome: CallOutcome, detail: str)          # detail: missing heading, exit code, seconds
 
-parse_seat(value: str) -> tuple[str, str]           # "vendor:model"; argparse type; unknown vendor → ArgumentTypeError
+parse_seat(value: str) -> tuple[str, str]           # "vendor:model"; argparse type; unknown vendor, or an agy model not gemini-*, → ArgumentTypeError
 default_proposers() -> list[tuple[str, str]]        # the constants below
 resolve_executables(vendors: set[str]) -> dict[str, Path]      # shutil.which per vendor; a miss is reported by the caller as exit 3
-vendor_ready(vendor: str, exe: Path, taskkill: Path | None = None) -> bool   # codex: `<exe> login status`; claude: `<exe> auth status`; past READINESS_TIMEOUT_SECONDS raises TimeoutExpired (group killed first); unlaunchable raises OSError
+vendor_ready(vendor: str, exe: Path, taskkill: Path | None = None) -> bool   # codex: `<exe> login status`; claude: `<exe> auth status`; agy: `<exe> usage`; past READINESS_TIMEOUT_SECONDS raises TimeoutExpired (group killed first); unlaunchable raises OSError
 load_deny_rules(home: Path, project: Path) -> list[str]        # permissions.deny from both settings.json files, verbatim; empty → caller exits 2
 build_prompt(phase, role, brief: Path, proposals: dict[str, str], critiques: dict[str, str], own: str | None) -> str
 claude_argv(exe: Path, seat: Seat, role: Role, out: Path, deny: Sequence[str] = ()) -> list[str]   # `out` unused
 codex_argv(exe: Path, seat: Seat, role: Role, out: Path, deny: Sequence[str] = ()) -> list[str]    # `role`, `deny` unused
-VENDOR_ARGV: dict[str, Callable[[Path, Seat, Role, Path, Sequence[str]], list[str]]]   # the third-vendor seam: one argv signature for every vendor
+agy_argv(exe: Path, seat: Seat, role: Role, out: Path, deny: Sequence[str] = ()) -> list[str]      # `role`, `out` unused; Read denies via agy_read_denies (task 029)
+agy_read_denies(deny: Sequence[str], home: Path) -> list[str]     # Claude Read(...) → read_file(...), literal + resolved; untranslatable → ValueError
+agy_stdin(prompt: str) -> str                       # the prompt as one stream-json user line
+extract_agy_response(log: Path, out: Path) -> str | None   # last agent_response of the result's conversation → out; else the reason there is none
+VENDOR_ARGV: dict[str, Callable[[Path, Seat, Role, Path, Sequence[str]], list[str]]]   # the vendor seam: one argv signature for every vendor
 validate_output(text: str, phase: Phase, role: Role, others: Sequence[str] = ()) -> str | None   # None when valid, else the first offending heading; `others` (critique only): labels needing a `### Seat <L>` line
-run_call(argv, prompt, out, log, timeout: int, writes_out: bool, validate: Callable[[str], str | None], taskkill: Path | None = None) -> CallResult   # one headless call; prompt on stdin; process group; distinct outcomes
+run_call(argv, prompt, out, log, timeout: int, writes_out: bool, validate: Callable[[str], str | None], taskkill: Path | None = None, *, extract=None, timeout_exit: int | None = None) -> CallResult   # one headless call; prompt on stdin; process group; distinct outcomes
 hook_canary_snapshot(project: Path) -> tuple[frozenset[str], float | None]  # names under claude-temp/sessions/ + mtime of .git/info/exclude
 hook_canary_tripped(before, after) -> bool          # pure comparison
 run_phase(phase, role, seats, prompts, others, seat_dir, exes, deny, timeout, taskkill, project, stop: threading.Event) -> dict[str, CallResult]   # one lane per vendor, lanes concurrent (ThreadPoolExecutor); sequential inside a lane; a canary trip sets `stop`
@@ -114,7 +122,7 @@ phase_runner(role, results, seat_dir, exes, deny, timeout, taskkill, project, st
 propose_phase(call, role, brief, seats, seat_dir, stop) -> dict[str, str] | Outcome   # valid proposals by label, or failed (canary → 3, no quorum → 5)
 critique_phase(call, role, brief, seats, proposals, seat_dir, stop) -> dict[str, str] | Outcome   # valid critiques by label, or failed (canary → 3)
 judge_phase(call, role, brief, judge, proposals, critiques, seat_dir, stop) -> str | Outcome   # the answer, or failed (timeout → 4, any other non-ok → 5)
-run_phases(call, role, brief, seats, judge, results, seat_dir, stop, critique) -> Outcome   # propose → critique → judge; complete | degraded | failed; a seat-file OSError → failed, exit 2
+run_phases(call, role, brief, seats, judge, results, seat_dir, stop, critique) -> Outcome   # propose → critique → judge; complete | degraded | failed; a seat-file OSError or UnicodeDecodeError → failed, exit 2
 finish_report(out, role, seats, results, max_calls, seat_dir, outcome) -> int   # write_report, echo the head; a write failure → 2
 run_debate(role, brief, out, proposers, judge, max_calls, timeout, dry_run, critique: bool = True) -> int   # preflight → dry-run plan, or probe_out → readiness → run_phases → finish_report
 parse_args(argv) -> argparse.Namespace
@@ -123,7 +131,7 @@ main(argv) -> int                                    # prints `out` last on ever
 
 Constants: `DEFAULT_CLAUDE_PROPOSER = "sonnet"`, `DEFAULT_JUDGE = ("claude", "fable")`,
 `DEFAULT_CODEX_TOP = "gpt-6-astra"` (verified by the spike; there is no cheap-tier default —
-decision 3), `MTIME_SLACK_SECONDS = 2.0` (§`run_call`), `MAX_PROPOSERS = 26` (labels are single
+decision 3), `DEFAULT_AGY_PROPOSER = "gemini-4-neon-high"` (task 029), `MTIME_SLACK_SECONDS = 2.0` (§`run_call`), `MAX_PROPOSERS = 26` (labels are single
 letters), `DEFAULT_MAX_CALLS = 9`, `DEFAULT_TIMEOUT_SECONDS = 900`, `READINESS_TIMEOUT_SECONDS = 30`,
 `QUORUM_PROPOSALS = 2`, `QUORUM_VENDORS = 2`, `ROLE_TOOLS = {"architect": "Read,Grep,Glob",
 "researcher": "WebSearch,WebFetch,Read"}`, `SEAT_DIR_SUFFIX = ".d"`,
@@ -179,7 +187,16 @@ with a stderr note, and it never probes `--out` or checks readiness. `--no-criti
 
 **One contract:** once step 3 has succeeded, every exit writes a report (§The report) — readiness
 failure, canary trip, quorum failure, judge failure, degraded and complete alike. Before step 3
-nothing has been probed, so nothing is written and `main` only prints `out`.
+nothing has been probed, so nothing is written and `main` only prints `out`. The report is
+written with `backslashreplace`, so no character can fail the write — only an `OSError` stops it
+(exit 2). `main` sets stdout and stderr to `backslashreplace` too.
+
+**Diagnostics are made safe, answers are not touched (task 029, all vendors).** Every string a
+vendor produced or influenced that enters a `REASON:`, a seat's detail, a model-id line or a
+stderr message goes through `safe_text`: one printable line, at most `DIAGNOSTIC_LIMIT` (300)
+characters ending `…` when cut, with newlines, other non-printables and lone surrogates shown as
+visible escapes (`\n`, `\x00`, `\u202e`, `\ud800`). A newline in vendor text therefore cannot
+add a header line to the report. Seat answers are never altered.
 
 ### The brief (KASPER writes it, seat-brief style)
 
@@ -207,6 +224,7 @@ report after the judge has written.
 |---|---|---|
 | `codex` | `<codex> exec -c features.multi_agent=false --ephemeral --sandbox read-only -m <model> -o <out>` | final message at `<out>` (Codex writes it); stdout+stderr to `<out>.log` |
 | `claude` | `<claude> -p --model <model> --output-format text --permission-mode dontAsk --tools <ROLE_TOOLS[role]> --no-session-persistence --setting-sources <CLAUDE_SETTING_SOURCES> --disallowedTools <every permissions.deny rule, verbatim>` | stdout is the final message; the script writes it to `<out>`; stderr to `<out>.log` |
+| `agy` | `<agy> -p "" --model <gemini-*> --input-format stream-json --output-format stream-json --print-timeout 0s --disable-slash-commands --mode accept-edits --settings <deny JSON>`; stdin is the prompt as one stream-json user line (task 029) | stdout+stderr to `<out>.log`; the script writes the last `agent_response` message to `<out>` ([agy-vendor.md](agy-vendor.md)) |
 
 Flags verified against the CLIs on this machine (`codex exec --help`: `-c`, `-m`, `-s read-only`, `--ephemeral`,
 `-o`, prompt from stdin when no positional; `claude --help`: `-p`, `--model`, `--output-format`,
@@ -221,10 +239,15 @@ there are deny rules; `--ephemeral` was added to the Codex argv at build (§Isol
 
 Every call is a `subprocess.Popen` in its own process group (`start_new_session=True` on POSIX,
 `creationflags=CREATE_NEW_PROCESS_GROUP` on Windows), stdin = the prompt, stdout/stderr as the
-table says, driven by `communicate(input=prompt, timeout=timeout)`. As built the signature is
-`run_call(argv, prompt, out, log, timeout, writes_out, validate, taskkill=None)`: `validate` is the
+table says. No pipe is used: the prompt is written to `<out>.prompt` and that file is the
+call's stdin, stdout and stderr go to files, and the call — started by `codex_seat.launch` —
+is awaited with `wait(timeout=timeout)`, so a surviving descendant holding a stream can never
+block the debate. As built the signature is `run_call(argv, prompt, out, log, timeout,
+writes_out, validate, taskkill=None, *, extract=None, timeout_exit=None)`: `validate` is the
 seat's `validate_output` bound to its phase, role, and `others`, so `invalid` is decided inside the
-call, and `taskkill` is the Windows `taskkill` resolved once before the first call.
+call, and `taskkill` is the Windows `taskkill` resolved once before the first call. `extract` (an `agy`
+seat's `extract_agy_response`) runs after exit 0 and turns a missing answer into `empty` with
+its reason; `timeout_exit` is a vendor exit code meaning its own deadline passed (`agy`'s 3).
 
 **Fresh output per call.** Immediately before each call the script deletes that call's `<out>` and
 `<out>.log` (`unlink(missing_ok=True)` — the same move `codex_seat.py` makes before each run,
@@ -241,16 +264,18 @@ wins, so no combination is ambiguous:
 | Order | Outcome | Rule | `detail` |
 |---|---|---|---|
 | 1 | `failed` | `Popen` raised `OSError` (not launchable) | the `OSError` text |
-| 2 | `timeout` | `communicate` raised `TimeoutExpired`; the **whole process group** was killed (`os.killpg(…, SIGKILL)` on POSIX; `<taskkill> /T /F /PID <pid>` via the resolved `taskkill` on Windows) and drained; partial transcript stays in `.log` | `"<timeout>s"` |
+| 2 | `timeout` | `wait` raised `TimeoutExpired`; the **whole process group** was killed (`os.killpg(…, SIGKILL)` on POSIX; `<taskkill> /T /F /PID <pid>` via the resolved `taskkill` on Windows) by `kill_and_wait`, then waited on for a bounded time (a survivor is named in
+`detail`, never awaited again); partial transcript stays in `.log`. Or the exit code is the
+vendor's `timeout_exit` (`agy`: 3) | `"<timeout>s"` |
 | 3 | `failed` | exit code non-zero — **regardless of what the output file holds**; a seat that reports failure is not trusted on content | the exit code |
-| 4 | `empty` | exit 0, output file missing, whitespace-only, or not rewritten since the pre-call delete (mtime < call start − 2 s) | `"no output"` / `"stale output"` |
+| 4 | `empty` | exit 0, output file missing, whitespace-only, or not rewritten since the pre-call delete (mtime < call start − 2 s); or the output file is not valid UTF-8 (every vendor); or the vendor's `extract` named why there is no answer (`agy`: no result, a non-`SUCCESS` status, denied actions, a malformed event or stream, a final message that is blank or not valid Unicode) | `"no output"` / `"stale output"` / `"output is not valid UTF-8"` / the `extract` reason |
 | 5 | `invalid` | exit 0, output present, `validate_output` named a missing, duplicated, or empty mandatory section | the heading |
 | 6 | `ok` | exit 0, fresh output, `validate_output` returned `None` | elapsed seconds |
 
 For the judge this means: rule 2 → exit 4; rules 1, 3, 4, 5 → exit 5 with the `detail` in
 `REASON:`. Nothing about judge failure is left to invent at build time.
 
-Timeout kills the group, not the direct child, because both CLIs are reached through npm shims
+Timeout kills the group, not the direct child, because the Claude and Codex CLIs are reached through npm shims
 (a `.cmd` on Windows, a node wrapper elsewhere): killing only the shim is what leaves a seat
 running after the debate has moved on. The upper bound on wall-clock is therefore
 `(calls in the longest lane) × --timeout` plus readiness; the design makes no softer promise.
@@ -349,7 +374,7 @@ pre-flight step 3; if writing the report itself raises `OSError` mid-run, the er
 |---|---|---|
 | 0 | complete | every seat `ok`, judge `ok` |
 | 1 | degraded | quorum met, judge `ok`, at least one proposer not `ok` in some phase — `## Seats` says which and why |
-| 2 | — (no report) or failed | bad arguments: unknown vendor, roster over `--max-calls`, `architect` with a `codex` judge, unreadable prompt/brief, cwd not a repository, `--out` unwritable, isolation not configured, no `permissions.deny` rule to pass; or a seat file unreadable mid-run (`failed` report, `REASON: seat file error: …`); or a report write failed mid-run |
+| 2 | — (no report) or failed | bad arguments: unknown vendor, roster over `--max-calls`, `architect` with a `codex` judge, any `agy` judge, an `agy` seat whose model is not `gemini-*`, a `Read` deny `agy` cannot express or a malformed deny list (task 029), unreadable prompt/brief, cwd not a repository, `--out` unwritable, isolation not configured, no `permissions.deny` rule to pass; or a seat file unreadable mid-run, or rewritten with bytes that are not UTF-8 after it was classified (`failed` report, `REASON: seat file error: …`); or a report write failed mid-run |
 | 3 | failed | a vendor unusable: not on PATH, readiness non-zero or past its 30 s deadline, or the CLI not launchable (report written, `REASON: vendor <name> not resolved / not signed in / readiness timed out after 30s / not launchable: <error>`); **or** the hook canary tripped after a Claude call (report written, `REASON: claude seat executed hooks — isolation broken`) |
 | 4 | failed | the judge call timed out and its process group was killed — proposals and critiques stay on disk |
 | 5 | failed | quorum not met after propose (`REASON: <n> valid proposals from <m> vendors`), or the judge outcome was `empty`, `invalid` (`REASON: judge output missing <heading>`) or `failed` |
@@ -361,8 +386,8 @@ pre-flight step 3; if writing the report itself raises `OSError` mid-run, the er
   Nothing is retried — a retry into a rate-limited pool is the hang this design forbids.
 - A **critic** with any outcome other than `ok` keeps its proposal in the judge's inputs; only its
   critique is absent. Status becomes `degraded`.
-- **Quorum** is two `ok` proposals from two vendors. On the default roster the one Codex seat is
-  the only second vendor, so losing it alone ends the debate at exit 5. Below it there is no debate to judge: exit 5,
+- **Quorum** is two `ok` proposals from two vendors. On the default roster the Codex and `agy` seats
+  are the only other vendors, so losing both ends the debate at exit 5. Below it there is no debate to judge: exit 5,
   report written with `REASON:`, no critique or judge call made. KASPER takes the single-agent
   path for the role.
 - The **judge** is the one call with no substitute: `timeout` → exit 4; `empty`/`invalid`/`failed`
@@ -448,17 +473,23 @@ found CLAUDE.md not loaded (both files dropped) and the home auto-memory index l
 ## Boundaries
 
 - **Writes:** only `--out`, `<out>.log`, and `<out>.d/*` — under the session scratch dir KASPER
-  names. Seats write nothing: Codex is `read-only`; Claude has no `Write`/`Edit`/`Bash`, runs no
+  names. Claude and Codex seats write nothing: Codex is `read-only`; Claude has no `Write`/`Edit`/`Bash`, runs no
   hooks, and carries the session's `permissions.deny` list as `--disallowedTools` so the
-  credential-path reads stay refused with the settings narrowed (§Isolation).
+  credential-path reads stay refused with the settings narrowed (§Isolation). An `agy` seat
+  (task 029) is not sandboxed: its writes, shell and MCP are denied by its own settings, yet a
+  run may write under `~/.gemini` and add `subagent-*` worktree entries to `.git` — the
+  human's accepted risk, `.claude/rules/boundaries.md`.
 - **Network:** the researcher's Claude seats read the web through `WebSearch`/`WebFetch`; Codex
-  seats need `codex exec` web search (unconfirmed — rollout note). Those are reads. No seat can
-  POST: no `Bash`, no `curl`, Codex sandboxed. Both vendors' calls use the CLIs' saved sign-ins —
+  seats need `codex exec` web search (unconfirmed — rollout note). Those are reads. An `agy` seat keeps `agy`'s web search,
+  which no deny key stops (task 029). No seat can
+  POST: no `Bash`, no `curl`, Codex sandboxed, `agy` with `command(*)` and `mcp(*)` denied.
+  Every vendor's calls use the CLIs' saved sign-ins —
   the "calls the project's own code makes with already-configured credentials" exception.
 - **Secrets:** nothing is passed on argv; prompts go over stdin; transcript logs stay in scratch,
   which is git-excluded.
 - **One hop:** seats never address each other; the script passes files. Codex cannot spawn
-  sub-threads (`features.multi_agent=false`); the Claude tool list excludes `Agent`.
+  sub-threads (`features.multi_agent=false`); the Claude tool list excludes `Agent`. `agy`'s own
+  subagents stay available by the human's decision (task 029).
 - **Owner ≠ verifier:** architect debate → the architect agent authors `docs/design/<slug>.md`
   from the report (decision 1) → the Codex arch-reviewer judges it. The judge (Claude) and the
   reviewer (Codex) differ by vendor; the script enforces this with the architect/codex-judge
@@ -500,25 +531,26 @@ its own answer.
 
 ## Cost
 
-- Calls per debate: `2·P + 1`; default roster P = 4 → **9 calls**: 7 Claude (3 Sonnets × propose
-  and critique, plus the Fable judge) and 2 Codex (1 seat × two phases). `--max-calls` (default
+- Calls per debate: `2·P + 1`; default roster P = 4 → **9 calls**: 5 Claude (2 Sonnets × propose
+  and critique, plus the Fable judge), 2 Codex and 2 `agy` (1 seat each × two phases). `--max-calls` (default
   9) is checked before the first call; a roster that would exceed it is exit 2. KASPER lowers it
   to shrink a debate (`--max-calls 7` fits P = 3) and names the roster accordingly; a larger
-  explicit roster needs a raised cap. The Claude lane is the long one: seven sequential calls, so
-  the wall-clock bound is `7 × --timeout` plus readiness.
-- Both vendors' calls draw on the CLIs' saved sign-ins, the same pools the Codex seats and
+  explicit roster needs a raised cap. The Claude lane is the long one: five sequential calls, so
+  the wall-clock bound is `5 × --timeout` plus readiness.
+- Every vendor's calls draw on the CLIs' saved sign-ins, the same pools the Codex seats and
   KASPER's own session already use — the Claude seats share **KASPER's** pool. One lane per vendor
   keeps the burst to one call at a time per pool.
 - **Task doc, one line per debate**, copied from the header:
-  `- debate(architect): 4 proposers (3 claude, 1 codex) · judge claude:fable · CALLS 9/9 · DEBATE: degraded · <report path>`
+  `- debate(architect): 4 proposers (2 claude, 1 codex, 1 agy) · judge claude:fable · CALLS 9/9 · DEBATE: degraded · <report path>`
 - The pricing and rate-pool reasoning is deliberately not here (public repo, ADR-0003): it is in
   the session scratch report `claude-temp/sessions/c5a3943f-469f-48e5-aa32-d3c9366c65e0/reports/015-researcher-multi-vendor.md`, local-only.
 
 ## Windows
 
-Both CLIs run on Windows. The script must:
+Claude and Codex run on Windows; `agy` there is untested (its inline `--settings` JSON through
+a `.cmd` shim is unverified). The script must:
 
-- resolve `claude`, `codex`, and (on Windows) `taskkill` with `shutil.which()` **once, in
+- resolve `claude`, `codex`, `agy`, and (on Windows) `taskkill` with `shutil.which()` **once, in
   pre-flight**, and run the resolved paths everywhere — readiness checks, seat calls, and the
   timeout kill alike. npm installs `.cmd` shims there, and `CreateProcess` does not apply
   `PATHEXT` the way a shell does; never `shell=True`;
@@ -533,8 +565,9 @@ Both CLIs run on Windows. The script must:
   what it prints; no shell operators anywhere in an argv.
 
 Reported, not fixed here: `codex_seat.py` passes the composed prompt as an argv element
-(`codex_argv`, prompt last), runs the bare head `"codex"` in both `codex_argv` and `is_logged_in`
-(`codex_seat.py:195`), and uses `subprocess.run(timeout=…)`, which kills the shim only. Nothing
+(`codex_argv`, prompt last). The other two items reported here at build are since fixed: it
+runs the `shutil.which`-resolved Codex in both the seat call and `is_logged_in`, and starts the
+seat with `launch` and kills it with `kill_and_wait`, the group kill this script shares. Nothing
 on Windows has been run by a human since the port (known debt).
 
 ## Ledger and permissions — none proposed (decision 5)

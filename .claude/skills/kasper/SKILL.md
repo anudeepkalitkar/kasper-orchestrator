@@ -63,7 +63,10 @@ copy under development is the one exercised. Below, `<scripts>` stands for which
    ADR); a previous single-agent answer was rejected by the human or drew a P1 from a seat; the
    human asked. Never for a one-file obvious design, a single-source lookup, or a repeat on the
    same question. The report is the primary input of the next spawn; copy its header line into the
-   task doc; `DEBATE: failed` means the single-agent path, not a retry.
+   task doc; `DEBATE: failed` means the single-agent path, not a retry. The default seats
+   span three vendors — one Codex, one Antigravity (`agy`) and two Claude proposers, a Claude
+   Fable judge, 9 calls; the `agy` seat is not sandboxed and may leave state under `~/.gemini`
+   and `subagent-*` worktree entries in `.git`, as `rules/boundaries.md` records.
 4. **The chain is law:** human → you → agents. Agents cannot talk to each other; anything
    cross-discipline routes through you. They **cannot ask the human anything** — an agent at a
    genuine fork stops and reports the question; you ask (AskUserQuestion), then **resume that

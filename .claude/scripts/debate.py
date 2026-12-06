@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Run one KASPER debate: several seats on two vendors propose, critique, and one judge answers.
+"""Run one KASPER debate: seats on several vendors propose, critique, and one judge answers.
 
 The design is ``docs/design/debate-seats.md`` (ADR-0014). KASPER invokes this script as one
 Bash call before an ``architect`` (or, once enabled, ``researcher``) spawn whose question is
-contested. Every seat is a headless CLI call — ``claude -p`` or ``codex exec`` on the CLI's
-saved sign-in — run read-only, with its prompt on stdin, in its own process group:
+contested. Every seat is a headless CLI call — ``claude -p``, ``codex exec`` or ``agy -p`` on
+the CLI's saved sign-in — run read-only, with its prompt on stdin, in its own process group:
 
 1. **propose** — every proposer answers the brief independently;
 2. **critique** — every proposer with a valid proposal reads all valid proposals, anonymised
@@ -23,6 +23,13 @@ Claude seats run only under the verified hook isolation (:data:`CLAUDE_SETTING_S
 with the session's ``permissions.deny`` rules passed as ``--disallowedTools``, and a hook
 canary is checked around every Claude call: a trip ends the debate.
 
+Antigravity (``agy``) seats propose and critique, never judge. agy has no sandbox this script
+can pin, so a seat is read-only by deny rules alone (``--settings``: every write, command and
+MCP call denied, plus the session's ``Read(...)`` denies translated to ``read_file(...)``).
+Web search and agy's own subagents stay available — the human's accepted risk, 2026-12-06.
+The prompt goes in as one stream-json line and the seat's answer is the last
+``agent_response`` message of the event stream.
+
 The project is the **working directory** the script runs from, as with ``codex_seat.py``;
 ``--brief`` and ``--out`` are relative to it, and a directory with no ``.git`` is refused.
 
@@ -35,11 +42,13 @@ Usage:
 Exit codes:
     0  complete — every seat ok, judge ok
     1  degraded — quorum met, judge ok, at least one proposer not ok in some phase
-    2  bad arguments: unknown vendor, roster over --max-calls, ``architect`` with a codex
-       judge, an unreadable prompt/brief, a cwd that is not a repository, an unwritable
-       --out, Claude seat isolation not configured, no deny rules; or a report write failed
-    3  a vendor is unusable (not on PATH, not signed in, readiness timed out), or the hook
-       canary tripped after a Claude call
+    2  bad arguments: unknown vendor, an agy seat whose model is not ``gemini-*``, roster over
+       --max-calls, ``architect`` with a codex judge, any agy judge, an unreadable
+       prompt/brief, a cwd that is not a repository, an unwritable --out, Claude seat
+       isolation not configured, no deny rules, a malformed deny list or a ``Read`` deny agy
+       cannot express; or a report write failed
+    3  a vendor is unusable (not on PATH, not signed in — ``agy usage`` for agy — readiness
+       timed out), or the hook canary tripped after a Claude call
     4  the judge call timed out and its process group was killed
     5  quorum not met after propose, or the judge's output was empty, invalid, or failed
 """
@@ -47,6 +56,7 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import shutil
 import subprocess
@@ -97,20 +107,48 @@ ROLES: tuple[Role, ...] = ("researcher", "architect")
 #: The phases, in the order they run.
 PHASES: tuple[Phase, ...] = ("propose", "critique", "judge")
 
-#: Default proposers (the human's decision, 2026-10-14): one top Codex seat, three Claude
-#: seats. The lower GPT-6 tiers are not served on the Codex sign-in this setup uses (HTTP 400,
-#: spike 2026-10-14); only the top tier answers. ``--seat`` still accepts any model id.
+#: Default proposers (the human's decision, 2026-12-06): one top Codex seat, one Antigravity
+#: seat, two Claude seats. The lower GPT-6 tiers are not served on the Codex sign-in this setup
+#: uses (HTTP 400, spike 2026-10-14); only the top tier answers. ``--seat`` still accepts any
+#: model id (``gemini-*`` only for agy).
 DEFAULT_CLAUDE_PROPOSER: str = "sonnet"
 DEFAULT_CODEX_TOP: str = "gpt-6-astra"
+DEFAULT_AGY_PROPOSER: str = "gemini-4-neon-high"
 
 #: The judge never proposes; for an architect debate it must not share the Codex
-#: arch-reviewer's vendor.
+#: arch-reviewer's vendor, and it is never agy, whose seats are read-only by deny rules alone.
 DEFAULT_JUDGE: tuple[str, str] = ("claude", "fable")
+
+#: agy serves Google's models and Anthropic's; only a Gemini id keeps the vendor mix honest.
+AGY_MODEL_PREFIX: str = "gemini-"
+
+#: ``0s`` waits until the turn completes (agy's documented default), so the debate's own
+#: ``--timeout`` group kill is the only deadline.
+AGY_PRINT_TIMEOUT: str = "0s"
+
+#: agy's default mode is ``auto``, which reads outside the workspace without asking (agy
+#: reference, ``agentMode``, v1.5.14+). ``accept-edits`` does not; deny rules hold in every
+#: mode, so writes stay denied (verified headless with this deny set, 2026-12-06).
+AGY_MODE: str = "accept-edits"
+
+#: agy exits 3 when its own print timeout passes (task 029's first spike, call C7); the debate
+#: reports it as the seat's ``timeout``.
+AGY_TIMEOUT_EXIT: int = 3
+
+#: Every agy seat's base deny set: no write, no command, no MCP tool. Web search and agy's own
+#: subagents stay allowed by the human's decision (2026-12-06).
+AGY_BASE_DENY: tuple[str, ...] = ("write_file(*)", "command(*)", "mcp(*)")
+
+#: A Claude deny rule on reads, and the recursive suffix agy's directory form already implies
+#: (agy: a ``read_file(<dir>)`` rule covers everything under it).
+CLAUDE_READ_TOOL: str = "Read"
+RECURSIVE_SUFFIX: str = "/**"
+GLOB_CHARS: str = "*?[{"
 
 DEFAULT_MAX_CALLS: int = 9
 DEFAULT_TIMEOUT_SECONDS: int = 900
 
-#: ``login status`` / ``auth status`` are local credential reads — they should answer at once.
+#: ``login status`` / ``auth status`` / ``usage`` make no model call — they should answer at once.
 READINESS_TIMEOUT_SECONDS: int = 30
 
 #: Below two valid proposals from two vendors there is no debate to judge.
@@ -175,6 +213,7 @@ JUDGE_LABEL: str = "judge"
 READINESS_ARGS: dict[str, tuple[str, ...]] = {
     "codex": ("login", "status"),
     "claude": ("auth", "status"),
+    "agy": ("usage",),
 }
 
 #: Vendors whose CLI writes the final message to ``<out>`` itself (Codex's ``-o``); the
@@ -218,6 +257,35 @@ PhaseCall = Callable[
 #: ``REASON:`` when the hook canary trips.
 CANARY_REASON: str = "claude seat executed hooks — isolation broken"
 
+#: The longest a diagnostic (a reason, a seat detail, an echoed error) may run in the report.
+DIAGNOSTIC_LIMIT: int = 300
+
+#: How every text file this script authors for KASPER is encoded: never an encoding error.
+REPORT_ERRORS: str = "backslashreplace"
+
+
+def safe_text(text: str, limit: int = DIAGNOSTIC_LIMIT) -> str:
+    """Make a diagnostic safe to write anywhere: one line, printable, encodable, bounded.
+
+    Any character that is not printable — a newline (which could forge a report header
+    line), NUL, a bidi override, a lone surrogate — becomes its visible escape (``\\n``,
+    ``\\x00``, ``\\u202e``, ``\\ud800``). Replacement is right here, for a *diagnostic*;
+    a seat's answer is never altered (:func:`agy_seat_text`). Printable text, the normal
+    case, passes unchanged.
+
+    Args:
+        text: A reason, detail or message that a vendor may have produced or influenced.
+        limit: The maximum length; longer text is cut and ends ``…``.
+
+    Returns:
+        The safe text.
+    """
+    escaped = "".join(
+        char if char.isprintable() else char.encode("unicode_escape").decode("ascii")
+        for char in text
+    )
+    return escaped if len(escaped) <= limit else escaped[: limit - 1] + "…"
+
 
 def parse_seat(value: str) -> tuple[str, str]:
     """Parse one ``vendor:model`` argument (argparse ``type``).
@@ -229,7 +297,8 @@ def parse_seat(value: str) -> tuple[str, str]:
         ``(vendor, model)``.
 
     Raises:
-        argparse.ArgumentTypeError: The text is not ``vendor:model`` or the vendor is unknown.
+        argparse.ArgumentTypeError: The text is not ``vendor:model``, the vendor is unknown,
+            or an agy seat names a model that is not ``gemini-*``.
     """
     vendor, sep, model = value.partition(":")
     if not sep or not model:
@@ -237,14 +306,18 @@ def parse_seat(value: str) -> tuple[str, str]:
     if vendor not in VENDOR_ARGV:
         known = ", ".join(sorted(VENDOR_ARGV))
         raise argparse.ArgumentTypeError(f"unknown vendor {vendor!r} — known: {known}")
+    if vendor == "agy" and not model.startswith(AGY_MODEL_PREFIX):
+        raise argparse.ArgumentTypeError(
+            f"invalid agy model {model!r} — agy seats take {AGY_MODEL_PREFIX}* models only"
+        )
     return vendor, model
 
 
 def default_proposers() -> list[tuple[str, str]]:
-    """Return the default proposer roster: one top Codex seat and three Claude seats."""
+    """Return the default proposer roster: one Codex, one Antigravity and two Claude seats."""
     return [
         ("codex", DEFAULT_CODEX_TOP),
-        ("claude", DEFAULT_CLAUDE_PROPOSER),
+        ("agy", DEFAULT_AGY_PROPOSER),
         ("claude", DEFAULT_CLAUDE_PROPOSER),
         ("claude", DEFAULT_CLAUDE_PROPOSER),
     ]
@@ -254,7 +327,7 @@ def vendor_ready(vendor: str, exe: Path, taskkill: Path | None = None) -> bool:
     """Report whether a vendor's CLI is signed in, via its resolved executable.
 
     Args:
-        vendor: ``codex`` or ``claude``.
+        vendor: ``codex``, ``claude`` or ``agy``.
         exe: The resolved CLI path.
         taskkill: The resolved ``taskkill`` on Windows, for the group kill.
 
@@ -277,7 +350,7 @@ def vendor_ready(vendor: str, exe: Path, taskkill: Path | None = None) -> bool:
     except subprocess.TimeoutExpired:
         cleanup = kill_and_wait(process, taskkill)
         if cleanup is not None:
-            print(f"{vendor} readiness cleanup failed: {cleanup}", file=sys.stderr)
+            print(f"{vendor} readiness cleanup failed: {safe_text(cleanup)}", file=sys.stderr)
         raise
 
 
@@ -285,7 +358,9 @@ def load_deny_rules(home: Path, project: Path) -> list[str]:
     """Collect ``permissions.deny`` from the user's and the project's ``settings.json``.
 
     Narrowing ``--setting-sources`` drops the deny backstop those files carry, so the rules
-    travel with each Claude seat as ``--disallowedTools`` — verbatim, deduplicated in order.
+    travel with each Claude seat as ``--disallowedTools`` — verbatim, deduplicated in order —
+    and, translated, with each agy seat (:func:`agy_read_denies`). A deny list this function
+    cannot read as written fails closed: silently skipping a malformed entry would drop a rule.
 
     Args:
         home: The user's home directory (reads ``~/.claude/settings.json``).
@@ -296,19 +371,91 @@ def load_deny_rules(home: Path, project: Path) -> list[str]:
 
     Raises:
         OSError: A settings file exists but cannot be read.
-        ValueError: A settings file is not valid JSON.
+        ValueError: A settings file is not valid JSON, is not an object, or its
+            ``permissions`` is not an object or its ``permissions.deny`` not a list of strings.
     """
     rules: list[str] = []
     for settings in (home / ".claude" / "settings.json", project / ".claude" / "settings.json"):
         if not settings.is_file():
             continue
         data = json.loads(settings.read_text(encoding="utf-8"))
-        permissions = data.get("permissions", {}) if isinstance(data, dict) else {}
-        deny = permissions.get("deny", []) if isinstance(permissions, dict) else []
+        if not isinstance(data, dict):
+            raise ValueError(f"{settings} must hold a JSON object")
+        permissions = data.get("permissions", {})
+        if not isinstance(permissions, dict):
+            raise ValueError(f"{settings}: 'permissions' must be an object")
+        deny = permissions.get("deny", [])
+        if not isinstance(deny, list) or not all(isinstance(rule, str) for rule in deny):
+            raise ValueError(f"{settings}: 'permissions.deny' must be a list of strings")
         for rule in deny:
-            if isinstance(rule, str) and rule not in rules:
+            if rule not in rules:
                 rules.append(rule)
     return rules
+
+
+def agy_read_path(pattern: str, home: Path) -> Path:
+    """Translate one Claude ``Read(...)`` path pattern into the absolute path agy matches.
+
+    ``~/x`` is under ``home``, ``//x`` is the absolute ``/x``; a trailing ``/**`` is dropped
+    because agy's directory form already covers the subtree. Anything else — a relative or
+    settings-relative path, a glob — has no faithful agy form, so it is refused.
+
+    Args:
+        pattern: The text inside ``Read(...)``.
+        home: The user's home directory.
+
+    Returns:
+        The absolute path, as written (not resolved).
+
+    Raises:
+        ValueError: The pattern cannot be expressed as an agy ``read_file`` target.
+    """
+    path = pattern.removesuffix(RECURSIVE_SUFFIX)
+    if any(char in path for char in GLOB_CHARS):
+        raise ValueError(f"cannot translate Read({pattern}) for agy: a glob has no agy form")
+    if path == "~" or path.startswith("~/"):
+        return home / path[2:]
+    if path.startswith("//") and len(path) > len("//"):
+        return Path(path[1:])
+    raise ValueError(f"cannot translate Read({pattern}) for agy: use a ~/ or // absolute path")
+
+
+def agy_read_denies(deny: Sequence[str], home: Path) -> list[str]:
+    """Translate the session's Claude ``Read`` denies into agy ``read_file`` denies.
+
+    Each path is emitted as written and, when it differs, in its resolved form — agy's file
+    tool matches the canonical path, so ``/etc`` alone would not bind ``/private/etc`` (task
+    029 spike III §E). Edit/Write rules are covered by ``write_file(*)``, Bash by
+    ``command(*)``; other rules have no agy read to deny and are skipped.
+
+    Args:
+        deny: Claude ``permissions.deny`` rules.
+        home: The user's home directory, for ``~/`` patterns.
+
+    Returns:
+        The ``read_file(...)`` rules, deduplicated in order; a bare ``Read`` becomes
+        ``read_file(*)``.
+
+    Raises:
+        ValueError: A ``Read`` rule is malformed or cannot be expressed for agy.
+    """
+    denies: list[str] = []
+    for rule in deny:
+        tool, paren, rest = rule.partition("(")
+        if tool != CLAUDE_READ_TOOL:
+            continue
+        if not paren:
+            targets = ["*"]
+        elif rest.endswith(")") and rest[:-1]:
+            path = agy_read_path(rest[:-1], home)
+            targets = [str(path), str(path.resolve())]
+        else:
+            raise ValueError(f"cannot translate {rule!r} for agy: malformed rule")
+        for target in targets:
+            entry = f"read_file({target})"
+            if entry not in denies:
+                denies.append(entry)
+    return denies
 
 
 def read_prompt_file(name: str) -> str:
@@ -436,12 +583,263 @@ def codex_argv(exe: Path, seat: Seat, role: Role, out: Path, deny: Sequence[str]
     ]
 
 
-#: The third-vendor seam: vendor name → argv builder. A new vendor is one function, one
-#: entry here, and one line in :data:`READINESS_ARGS`.
+def agy_argv(exe: Path, seat: Seat, role: Role, out: Path, deny: Sequence[str] = ()) -> list[str]:
+    """Build a headless ``agy -p`` call, read-only by deny rules (prompt as stream-json stdin).
+
+    agy has no sandbox this script pins; ``--settings`` denies every write, command and MCP
+    call, plus the session's ``Read`` denies translated by :func:`agy_read_denies`. The
+    settings are passed inline and never saved by agy.
+
+    Args:
+        exe: The resolved ``agy`` executable.
+        seat: The seat to run.
+        role: Unused — one deny set for both roles; one shared signature.
+        out: Unused — the answer is extracted from the transcript; one shared signature.
+        deny: Claude ``permissions.deny`` rules; the ``Read`` ones are translated.
+
+    Returns:
+        The argv.
+
+    Raises:
+        ValueError: A ``Read`` deny cannot be expressed for agy (pre-flight checks first).
+    """
+    settings = {
+        "toolPermission": "request-review",
+        "allowNonWorkspaceAccess": False,
+        "permissions": {"deny": [*AGY_BASE_DENY, *agy_read_denies(deny, Path.home())]},
+    }
+    return [
+        str(exe),
+        "-p",
+        "",
+        "--model",
+        seat.model,
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--print-timeout",
+        AGY_PRINT_TIMEOUT,
+        "--disable-slash-commands",
+        "--mode",
+        AGY_MODE,
+        "--settings",
+        json.dumps(settings),
+    ]
+
+
+def agy_stdin(prompt: str) -> str:
+    """Frame a prompt as the one stream-json user message agy reads on stdin.
+
+    Args:
+        prompt: The seat's prompt.
+
+    Returns:
+        One NDJSON line, newline-terminated.
+    """
+    return json.dumps({"event": "user", "message": {"content": prompt}}) + "\n"
+
+
+def extract_agy_response(log: Path, out: Path) -> str | None:
+    """Write the seat's answer — the last ``agent_response`` message — from agy's event stream.
+
+    The stream's ``result.response`` concatenates every assistant message, interim chatter
+    included, so only the highest ``step_index`` of the result's own conversation is the
+    answer. Lines that are not JSON objects (stderr shares the transcript) are skipped. agy
+    exits 0 even when an Ask was auto-denied and the turn cut short, so a non-empty
+    ``denied_actions`` invalidates the seat too.
+
+    Args:
+        log: The call's transcript (stdout and stderr).
+        out: Where the answer is written; left untouched when there is none.
+
+    Returns:
+        ``None`` when the answer was written, else why the seat has no valid answer.
+
+    Raises:
+        OSError: ``out`` could not be written.
+    """
+    try:
+        # surrogateescape keeps undecodable bytes visible, so agy_events can skip those lines.
+        # Read whole, like every other seat's output (classify_output); no vendor is capped.
+        raw = log.read_text(encoding="utf-8", errors="surrogateescape")
+    except OSError as exc:
+        return f"transcript unreadable: {exc}"
+    text, problem = agy_seat_text(raw)
+    if text is None:
+        return problem
+    # agy_seat_text guarantees ``text`` encodes as UTF-8, so this write cannot fail on content.
+    out.write_text(text, encoding="utf-8")
+    return None
+
+
+def agy_seat_text(raw: str) -> tuple[str, None] | tuple[None, str]:
+    """The untrusted-input boundary for agy output: a valid seat text, or why there is none.
+
+    Contract: this function never raises. Whatever the transcript holds, the result is either
+    ``(text, None)`` — the last ``agent_response`` of the result's conversation, non-blank and
+    guaranteed to encode as UTF-8 — or ``(None, reason)``, which the caller reports as the
+    seat's ``empty`` outcome.
+
+    Args:
+        raw: The transcript, decoded with ``surrogateescape``.
+
+    Returns:
+        ``(text, None)`` or ``(None, reason)``.
+    """
+    try:
+        return _agy_seat_text(raw)
+    except Exception as exc:
+        # Deliberate, and only here: agy's output is untrusted input and this boundary's
+        # contract is "never raise" — a hostile stream must cost one seat, never the debate's
+        # report. Nothing of ours runs inside (no launch, no file write), so this cannot hide a
+        # failure of our own I/O; the exception type stays visible in the seat's reason.
+        return None, f"malformed agy stream: {type(exc).__name__}"
+
+
+def _agy_seat_text(raw: str) -> tuple[str, None] | tuple[None, str]:
+    """:func:`agy_seat_text` without its last-resort guard (see there)."""
+    steps: dict[tuple[str, int], list[str]] = {}
+    result: AgyResult | None = None
+    for event in agy_events(raw):
+        kind = event.get("event")
+        if kind == "step_update":
+            step = agy_response_step(event.get("step_update"))
+            if isinstance(step, str):
+                return None, step
+            if step is not None:
+                steps.setdefault((step[0], step[1]), []).append(step[2])
+        elif kind == "result":
+            parsed = agy_result(event.get("result"))
+            if isinstance(parsed, str):
+                return None, parsed
+            result = parsed
+    if result is None:
+        return None, "no result event"
+    conversation, status, denied = result
+    if status != "SUCCESS":
+        return None, f"result status {safe_text(status)}"
+    if denied:
+        return None, f"denied actions: {denied}"
+    own = [index for cid, index in steps if cid == conversation]
+    joined = "".join(steps[(conversation, max(own))]) if own else ""
+    try:
+        # Chunks may split a surrogate pair ("\ud83d" then "\ude00"); a UTF-16 round trip joins
+        # the pair and rejects a lone surrogate. Never replaced: altered text is not a proposal.
+        text = joined.encode("utf-16-le", "surrogatepass").decode("utf-16-le")
+        text.encode("utf-8")
+    except UnicodeError:
+        return None, "final message is not valid Unicode"
+    if not text.strip():
+        return None, "empty final message"
+    return text, None
+
+
+#: A parsed agy ``result``: its conversation id, status, and how many actions were denied.
+AgyResult = tuple[str, str, int]
+
+
+def agy_events(raw: str) -> list[dict[str, object]]:
+    """Split an agy transcript into its JSON-object lines.
+
+    A line that held bytes that are not UTF-8, is not JSON (stderr shares the transcript; a
+    killed call leaves a truncated last line), is nested past the parser's limit, or is not an
+    object is skipped — it carries no event this script reads.
+
+    Args:
+        raw: The transcript, decoded with ``surrogateescape``.
+
+    Returns:
+        Every event object, in order.
+    """
+    events: list[dict[str, object]] = []
+    for line in raw.splitlines():
+        try:
+            line.encode("utf-8")  # an escaped (undecodable) byte cannot re-encode strictly
+            event = json.loads(line)
+        # The decoder's whole family on hostile input: ValueError (JSONDecodeError, an integer
+        # past the digit limit), RecursionError (deep nesting), UnicodeError (escaped bytes).
+        except (ValueError, RecursionError, UnicodeError):
+            continue
+        if isinstance(event, dict):
+            events.append(event)
+    return events
+
+
+def agy_response_step(step: object) -> tuple[str, int, str] | str | None:
+    """Read one ``step_update`` payload, type-checking every field this script uses.
+
+    Args:
+        step: The event's ``step_update`` value.
+
+    Returns:
+        ``(conversation_id, step_index, text_delta)`` for an ``agent_response`` step,
+        ``None`` for any other well-formed step, or why the payload is malformed.
+    """
+    if not isinstance(step, dict) or not isinstance(step.get("step_type"), str):
+        return "malformed step_update"
+    if step["step_type"] != "agent_response":
+        return None
+    conversation, index = step.get("conversation_id"), step.get("step_index")
+    # Optional: a closing ``state: DONE`` agent_response step may carry only usage, no
+    # text_delta (86 of 2065 in task 029's spike streams, e.g. spike/ev/c10.jsonl step 1).
+    # Present with a non-string type is still malformed (checked below).
+    delta = step.get("text_delta", "")
+    if not isinstance(conversation, str) or not conversation:
+        return "agent_response without a conversation_id"
+    # bool is an int subclass; True must not pass for step 1.
+    if not isinstance(index, int) or isinstance(index, bool) or not isinstance(delta, str):
+        return "malformed agent_response step"
+    return conversation, index, delta
+
+
+def agy_result(result: object) -> AgyResult | str:
+    """Read the ``result`` payload, type-checking every field this script uses.
+
+    Args:
+        result: The event's ``result`` value.
+
+    Returns:
+        The parsed :data:`AgyResult`, or why the payload is malformed.
+    """
+    if not isinstance(result, dict):
+        return "malformed result"
+    conversation, status = result.get("conversation_id"), result.get("status")
+    # Optional: agy writes denied_actions only when non-empty (27 of 30 spike results omit it,
+    # e.g. spike/ev/c10.jsonl; all 3 present are non-empty lists, e.g. spike/ev/c8.jsonl).
+    # Present as anything but a list is malformed (checked below).
+    denied = result.get("denied_actions", [])
+    if not isinstance(conversation, str) or not conversation:
+        return "result without a conversation_id"
+    if not isinstance(status, str) or not isinstance(denied, list):
+        return "malformed result"
+    return conversation, status, len(denied)
+
+
+#: The vendor seam: vendor name → argv builder. A new vendor is one function, one entry here,
+#: and one line in :data:`READINESS_ARGS`; one that frames stdin or extracts its answer from a
+#: transcript adds an entry to :data:`STDIN_FRAMES` / :data:`RESPONSE_EXTRACTORS`.
 VENDOR_ARGV: dict[str, Callable[[Path, Seat, Role, Path, Sequence[str]], list[str]]] = {
     "claude": claude_argv,
     "codex": codex_argv,
+    "agy": agy_argv,
 }
+
+#: Vendors whose prompt is framed before it becomes ``<out>.prompt``; others get it verbatim.
+STDIN_FRAMES: dict[str, Callable[[str], str]] = {"agy": agy_stdin}
+
+#: Vendors whose answer is extracted from the transcript after exit 0; their stdout goes to
+#: the transcript, as for :data:`WRITES_OUT`.
+RESPONSE_EXTRACTORS: dict[str, Callable[[Path, Path], str | None]] = {"agy": extract_agy_response}
+
+#: A vendor's exit code meaning its own deadline passed — classified ``timeout``.
+TIMEOUT_EXITS: dict[str, int] = {"agy": AGY_TIMEOUT_EXIT}
+
+
+def stdin_text(vendor: str, prompt: str) -> str:
+    """The text a vendor's CLI reads on stdin for ``prompt`` (framed per :data:`STDIN_FRAMES`)."""
+    frame = STDIN_FRAMES.get(vendor)
+    return prompt if frame is None else frame(prompt)
 
 
 def section_bodies(text: str) -> list[tuple[str, list[str]]]:
@@ -510,6 +908,9 @@ def classify_output(out: Path, started: float, validate: Callable[[str], str | N
         text = out.read_text(encoding="utf-8")
     except OSError:
         return CallResult("empty", "no output")
+    except UnicodeDecodeError:
+        # Vendor-written bytes: undecodable output is no answer, never replaced characters.
+        return CallResult("empty", "output is not valid UTF-8")
     if not text.strip():
         return CallResult("empty", "no output")
     missing = validate(text)
@@ -527,6 +928,9 @@ def run_call(
     writes_out: bool,
     validate: Callable[[str], str | None],
     taskkill: Path | None = None,
+    *,
+    extract: Callable[[Path, Path], str | None] | None = None,
+    timeout_exit: int | None = None,
 ) -> CallResult:
     """Run one headless call with the prompt on stdin, in its own process group.
 
@@ -546,6 +950,9 @@ def run_call(
         writes_out: True when the CLI writes ``out`` itself; else stdout is written there.
         validate: Returns the first offending heading of a text, or ``None``.
         taskkill: The resolved ``taskkill`` on Windows, for the group kill.
+        extract: After exit 0, writes the answer from ``(log, out)`` and returns ``None``, or
+            returns why there is none — then the call is ``empty`` with that detail.
+        timeout_exit: An exit code meaning the CLI's own deadline passed — ``timeout``.
 
     Returns:
         The classified :class:`CallResult`.
@@ -563,7 +970,8 @@ def run_call(
         stdin = files.enter_context(prompt_file.open(encoding="utf-8"))
         transcript = files.enter_context(log.open("w", encoding="utf-8"))
         # Claude prints its answer on stdout, so stdout goes straight to the output file;
-        # Codex writes the answer itself (-o), so its stdout is chatter for the transcript.
+        # Codex writes the answer itself (-o), so its stdout is chatter for the transcript;
+        # agy's stdout is an event stream, so it goes to the transcript for ``extract``.
         if writes_out:
             stdout: IO[str] = transcript
             stderr: int | IO[str] = subprocess.STDOUT
@@ -573,15 +981,22 @@ def run_call(
         try:
             process = launch(argv, stdout=stdout, stderr=stderr, stdin=stdin)
         except OSError as exc:
-            return CallResult("failed", str(exc))
+            return CallResult("failed", safe_text(str(exc)))
         try:
             returncode = process.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
             cleanup = kill_and_wait(process, taskkill)
-            detail = f"{timeout}s" if cleanup is None else f"{timeout}s; cleanup failed: {cleanup}"
+            failure = "" if cleanup is None else f"; cleanup failed: {safe_text(cleanup)}"
+            detail = f"{timeout}s{failure}"
             return CallResult("timeout", detail)
+    if returncode != 0 and returncode == timeout_exit:
+        return CallResult("timeout", f"exit {returncode}: the CLI's own deadline passed")
     if returncode != 0:
         return CallResult("failed", f"exit {returncode}")
+    if extract is not None:
+        problem = extract(log, out)
+        if problem is not None:
+            return CallResult("empty", safe_text(problem))
     return classify_output(out, started, validate)
 
 
@@ -671,15 +1086,18 @@ def run_phase(
                 return validate_output(text, phase, role, seat_others)
 
             before = hook_canary_snapshot(project) if seat.vendor == "claude" else None
+            extract = RESPONSE_EXTRACTORS.get(seat.vendor)
             done[seat.label] = run_call(
                 argv,
-                prompts[seat.label],
+                stdin_text(seat.vendor, prompts[seat.label]),
                 out,
                 Path(f"{out}{RUN_LOG_SUFFIX}"),
                 timeout,
-                seat.vendor in WRITES_OUT,
+                seat.vendor in WRITES_OUT or extract is not None,
                 validate,
                 taskkill,
+                extract=extract,
+                timeout_exit=TIMEOUT_EXITS.get(seat.vendor),
             )
             if before is not None and hook_canary_tripped(before, hook_canary_snapshot(project)):
                 stop.set()
@@ -697,7 +1115,7 @@ def seat_detail(result: CallResult | None) -> str:
     """Render one phase outcome for ``## Seats``: ``ok (212s)``, ``timeout (900s)``, ``not run``."""
     if result is None:
         return "not run"
-    return f"{result.outcome} ({result.detail})"
+    return f"{result.outcome} ({safe_text(result.detail)})"
 
 
 def write_report(
@@ -712,6 +1130,10 @@ def write_report(
     body: str,
 ) -> None:
     """Write the report: the script's header lines, the body, then the seat mapping.
+
+    Every vendor-influenced value in a header or seat line goes through :func:`safe_text`, so
+    none can add a line or fail to encode, and the file is written with ``backslashreplace`` —
+    once a debate has started, its report is always written (only an ``OSError`` stops it).
 
     Args:
         out: The report path.
@@ -738,20 +1160,24 @@ def write_report(
         f"DEBATE: {status}",
         f"ROLE: {role}",
         f"SEATS: proposed {proposed}/{total} · critiqued {critiqued}/{total}"
-        f" · judge {judge.vendor}:{judge.model} {judge_state}",
+        f" · judge {safe_text(judge.vendor)}:{safe_text(judge.model)} {judge_state}",
         f"CALLS: {calls_made}/{calls_cap}",
     ]
     if status == "failed":
-        lines.append(f"REASON: {reason}")
+        lines.append(f"REASON: {safe_text(reason or '')}")
     lines += ["", body.strip(), "", "## Seats"]
     for seat in proposers:
         propose = seat_detail(results.get("propose", {}).get(seat.label))
         critique = seat_detail(results.get("critique", {}).get(seat.label))
         lines.append(
-            f"- {seat.label} {seat.vendor}:{seat.model} — propose {propose} · critique {critique}"
+            f"- {seat.label} {safe_text(seat.vendor)}:{safe_text(seat.model)}"
+            f" — propose {propose} · critique {critique}"
         )
-    lines.append(f"- {JUDGE_LABEL} {judge.vendor}:{judge.model} — {seat_detail(judge_result)}")
-    out.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    judge_id = f"{safe_text(judge.vendor)}:{safe_text(judge.model)}"
+    lines.append(f"- {JUDGE_LABEL} {judge_id} — {seat_detail(judge_result)}")
+    # Encoded once through backslashreplace, so no character anywhere can fail the write.
+    text = ("\n".join(lines) + "\n").encode("utf-8", REPORT_ERRORS).decode("utf-8")
+    out.write_text(text, encoding="utf-8")
 
 
 def failure_body(seat_dir: Path) -> str:
@@ -833,7 +1259,7 @@ def print_plan(
                 own,
             )
             tag = phase if phase == "judge" else f"{phase} {seat.label}"
-            print(f"[{tag}] {describe_argv([*argv, prompt])}")
+            print(f"[{tag}] {describe_argv([*argv, stdin_text(seat.vendor, prompt)])}")
 
 
 def readiness_failure(
@@ -858,13 +1284,13 @@ def readiness_failure(
         except subprocess.TimeoutExpired:
             return exes, f"vendor {vendor} readiness timed out after {READINESS_TIMEOUT_SECONDS}s"
         except OSError as exc:
-            return exes, f"vendor {vendor} not launchable: {exc}"
+            return exes, f"vendor {vendor} not launchable: {safe_text(str(exc))}"
     return exes, None
 
 
 def failed(code: int, reason: str, seat_dir: Path) -> Outcome:
     """A ``failed`` outcome whose body lists the seat files that exist."""
-    return "failed", code, reason, failure_body(seat_dir)
+    return "failed", code, safe_text(reason), failure_body(seat_dir)
 
 
 def propose_phase(
@@ -990,8 +1416,10 @@ def run_phases(
                 return reviewed
             critiques = reviewed
         answer = judge_phase(call, role, brief, judge, proposals, critiques, seat_dir, stop)
-    except OSError as exc:
-        return failed(EXIT_BAD_ARGUMENTS, f"seat file error: {exc}", seat_dir)
+    # A seat file is re-read after classify_output passed it; a surviving descendant can still
+    # rewrite it with undecodable bytes in between — that ends in a report, never a traceback.
+    except (OSError, UnicodeDecodeError) as exc:
+        return failed(EXIT_BAD_ARGUMENTS, safe_text(f"seat file error: {exc}"), seat_dir)
     if isinstance(answer, tuple):
         return answer
     phases: tuple[Phase, ...] = ("propose", "critique") if critique else ("propose",)
@@ -1024,7 +1452,8 @@ def finish_report(
     try:
         write_report(out, role, status, seats, results, calls, max_calls, reason, body)
     except OSError as exc:
-        print(f"cannot write the report {out}: {exc} — seat files: {seat_dir}", file=sys.stderr)
+        message = f"cannot write the report {out}: {exc} — seat files: {seat_dir}"
+        print(safe_text(message), file=sys.stderr)
         return EXIT_BAD_ARGUMENTS
     echo_report(out)
     return code
@@ -1052,6 +1481,8 @@ def preflight(
         problem = f"{project} is not a repository — run from the project root."
     elif role == "architect" and judge[0] == "codex":
         problem = "an architect debate cannot have a codex judge — the arch-reviewer is codex"
+    elif judge[0] == "agy":
+        problem = "agy cannot judge — its seats are read-only by deny rules alone, proposers only"
     elif not proposers or len(proposers) > MAX_PROPOSERS:
         problem = f"a roster needs 1–{MAX_PROPOSERS} proposers"
     elif planned > max_calls:
@@ -1066,18 +1497,23 @@ def preflight(
     seats = [Seat(v, m, label) for (v, m), label in zip(proposers, ascii_uppercase, strict=False)]
     judge_seat = Seat(judge[0], judge[1], JUDGE_LABEL)
     deny: list[str] = []
-    if problem is None and "claude" in {seat.vendor for seat in [*seats, judge_seat]}:
-        if CLAUDE_SETTING_SOURCES is None and not dry_run:
-            problem = "debates disabled: Claude seat isolation not verified"
-        else:
+    vendors = {seat.vendor for seat in [*seats, judge_seat]}
+    if problem is None and "claude" in vendors and CLAUDE_SETTING_SOURCES is None and not dry_run:
+        problem = "debates disabled: Claude seat isolation not verified"
+    elif problem is None and vendors & {"claude", "agy"}:
+        try:
+            deny = load_deny_rules(Path.home(), project)
+        except (OSError, ValueError) as exc:
+            problem = f"cannot read permissions.deny: {exc}"
+        if problem is None and not deny:
+            problem = "no sensitive-read denies to pass to the Claude or agy seats"
+        if problem is None and "agy" in vendors:
             try:
-                deny = load_deny_rules(Path.home(), project)
-            except (OSError, ValueError) as exc:
-                problem = f"cannot read permissions.deny: {exc}"
-            if problem is None and not deny:
-                problem = "no sensitive-read denies to pass to the Claude seat"
+                agy_read_denies(deny, Path.home())
+            except ValueError as exc:
+                problem = str(exc)
     if problem is not None:
-        print(problem, file=sys.stderr)
+        print(safe_text(problem), file=sys.stderr)
         return EXIT_BAD_ARGUMENTS
     return seats, judge_seat, deny
 
@@ -1161,13 +1597,13 @@ def run_debate(
         try:
             print_plan(role, seats, judge_seat, brief, seat_dir, deny, critique)
         except OSError as exc:
-            print(f"cannot read a prompt or the brief: {exc}", file=sys.stderr)
+            print(safe_text(f"cannot read a prompt or the brief: {exc}"), file=sys.stderr)
             return EXIT_BAD_ARGUMENTS
         return 0
     try:
         probe_out(out, seat_dir)
     except OSError as exc:
-        print(f"cannot prepare {out}: {exc}", file=sys.stderr)
+        print(safe_text(f"cannot prepare {out}: {exc}"), file=sys.stderr)
         return EXIT_BAD_ARGUMENTS
 
     # From here on, every exit writes a report (the spec's "one contract").
@@ -1202,7 +1638,7 @@ def echo_report(out: Path) -> None:
 def parse_args(argv: list[str]) -> argparse.Namespace:
     """Parse the command line for :func:`main`."""
     parser = argparse.ArgumentParser(
-        description="Run a KASPER debate: propose → critique → judge across two vendors."
+        description="Run a KASPER debate: propose → critique → judge across several vendors."
     )
     parser.add_argument("role", choices=ROLES, help="The role the debate answers for.")
     parser.add_argument(
@@ -1227,7 +1663,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         type=parse_seat,
         default=DEFAULT_JUDGE,
         metavar="VENDOR:MODEL",
-        help=f"The judge (default: {':'.join(DEFAULT_JUDGE)}); never codex for architect.",
+        help=f"The judge (default: {':'.join(DEFAULT_JUDGE)}); never codex for architect,"
+        " never agy.",
     )
     parser.add_argument(
         "--max-calls",
@@ -1255,6 +1692,12 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 
 def main(argv: list[str]) -> int:
     """Run the requested debate, always naming the report path last."""
+    # Once a debate has started its report is always written and echoed: a console that
+    # cannot encode a character (a Windows code page) shows its escape instead of raising.
+    for name in ("stdout", "stderr"):
+        stream = getattr(sys, name, None)
+        if isinstance(stream, io.TextIOWrapper):
+            stream.reconfigure(errors=REPORT_ERRORS)
     args = parse_args(argv)
     role: Role = args.role  # argparse `choices` guarantees one of the ROLES literals
     proposers: list[tuple[str, str]] = args.seat if args.seat else default_proposers()

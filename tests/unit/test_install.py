@@ -22,7 +22,7 @@ _KASPER_COMMAND = 'python3 "$HOME/.claude/scripts/run_hook.py" notify'
 # ---------------------------------------------------------------- constants
 
 
-def test_owned_paths_include_the_nine_paths_with_debate_seats() -> None:
+def test_owned_paths_include_shared_rules_and_debate_seats() -> None:
     """The original paths plus Codex and debate seat prompts must ship."""
     assert install.OWNED_PATHS == (
         "agents",
@@ -33,6 +33,7 @@ def test_owned_paths_include_the_nine_paths_with_debate_seats() -> None:
         "scripts",
         "skills",
         "sounds",
+        "AGENTS.md",
         "CLAUDE.md",
     )
 
@@ -652,3 +653,70 @@ def test_merge_settings_seeds_missing_plain_values_without_aliasing() -> None:
     assert merged["new"] == {"items": ["default"]}
     merged["new"]["items"].append("home edit")
     assert source["new"] == {"items": ["default"]}
+
+
+def test_shared_render_preserves_codex_bytes_and_adds_agy_trigger() -> None:
+    """One source supplies exact Codex bytes and always-on agy rules."""
+    source = b"# Rules\nUnicode: \xc3\xa9\n"
+    rendered = install.render_shared(source)
+    assert set(rendered) == {
+        ".codex/AGENTS.md",
+        ".gemini/config/plugins/kasper/plugin.json",
+        ".gemini/config/plugins/kasper/rules/AGENTS.md",
+    }
+    assert rendered[".codex/AGENTS.md"] == source
+    assert rendered[".gemini/config/plugins/kasper/rules/AGENTS.md"] == (
+        b"---\ntrigger: always_on\n---\n\n" + source
+    )
+    assert json.loads(rendered[".gemini/config/plugins/kasper/plugin.json"])["name"] == "kasper"
+
+
+@pytest.mark.parametrize(
+    "shared",
+    [
+        None,
+        [],
+        {"../victim": "hash"},
+        {"/absolute": "hash"},
+        {".codex/../victim": "hash"},
+        {".codex/config.toml": "hash"},
+        {".gemini/config/plugins/kasper/other.md": "hash"},
+        {".codex/AGENTS.md": 1},
+    ],
+)
+def test_shared_manifest_rejects_nonallowlisted_paths_and_bad_shapes(
+    monkeypatch: pytest.MonkeyPatch,
+    shared: object,
+) -> None:
+    """A tampered shared manifest cannot confer ownership of arbitrary paths."""
+    monkeypatch.setattr(install, "_load_json", lambda path: {"shared": shared})
+    with pytest.raises(ValueError):
+        install._shared_manifest_files(Path("/base/.claude"))
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_shared_manifest_roundtrip_and_legacy_default(
+    monkeypatch: pytest.MonkeyPatch,
+    legacy: bool,
+) -> None:
+    """All three allowed keys survive JSON and older manifests default to no shared files."""
+    shared = dict.fromkeys(install.SHARED_TARGETS, "digest")
+    encoded = json.dumps({} if legacy else {"shared": shared})
+    monkeypatch.setattr(install, "_load_json", lambda path: json.loads(encoded))
+    assert install._shared_manifest_files(Path("/base/.claude")) == ({} if legacy else shared)
+
+
+def test_shared_plan_status_and_uninstall_are_owned_file_operations() -> None:
+    """Shared files follow create, overwrite, drift and conservative deletion semantics."""
+    source = install.render_shared(b"rules")
+    assert set(install.plan_files(source, {}).values()) == {"create"}
+    assert set(install.plan_files(source, source).values()) == {"unchanged"}
+    old = dict.fromkeys(source, b"old")
+    assert set(install.plan_files(source, old).values()) == {"overwrite"}
+    hashes = {key: install.sha256_hex(value) for key, value in source.items()}
+    newer = dict.fromkeys(source, "new")
+    assert set(install.status_report(hashes, {}, hashes).values()) == {"missing"}
+    assert set(install.status_report(hashes, hashes, hashes).values()) == {"ok"}
+    assert set(install.status_report(hashes, hashes, newer).values()) == {"behind"}
+    assert set(install.uninstall_plan(hashes, hashes).values()) == {"delete"}
+    assert set(install.uninstall_plan(hashes, newer).values()) == {"keep"}

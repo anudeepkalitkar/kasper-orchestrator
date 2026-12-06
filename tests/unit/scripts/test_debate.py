@@ -64,7 +64,7 @@ def test_critique_requires_other_seats(debate: ModuleType) -> None:
 )
 def test_read_only_argv(debate: ModuleType, role: str, tools: str) -> None:
     """Resolved heads, isolation, denies, and stdin-only prompts protect each seat."""
-    deny = ["Read(secret)", "Bash(sudo *)"]
+    deny = ["Read(~/secret)", "Bash(sudo *)"]
     assert debate.claude_argv(
         Path("/resolved/claude"), debate.Seat("claude", "m", "A"), role, Path("out"), deny
     ) == [
@@ -137,14 +137,14 @@ def test_deny_merge(debate: ModuleType, debate_files: dict[Path, str], missing: 
     """Denies merge verbatim and deduplicate, tolerating absent settings."""
     home = Path("/home/.claude/settings.json")
     project = Path("/project/.claude/settings.json")
-    debate_files[home] = '{"permissions":{"deny":["Read(home)","Read(secret)"]}}'
+    debate_files[home] = '{"permissions":{"deny":["Read(home)","Read(~/secret)"]}}'
     if missing in ("home", "both"):
         del debate_files[home]
     if missing in ("project", "both"):
         del debate_files[project]
-    expected = [] if missing == "both" else ["Read(secret)"]
+    expected = [] if missing == "both" else ["Read(~/secret)"]
     if missing not in ("home", "both"):
-        expected = ["Read(home)", "Read(secret)"]
+        expected = ["Read(home)", "Read(~/secret)"]
     assert debate.load_deny_rules(Path("/home"), Path("/project")) == expected
 
 
@@ -267,7 +267,7 @@ def test_preflight_stops_before_seats(
             "SEATS: proposed 0/4 · critiqued 0/4 · judge claude:fable not run",
             "CALLS: 0/9",
         ]
-        assert report.splitlines()[4].startswith("REASON: vendor claude")
+        assert report.splitlines()[4].startswith("REASON: vendor agy")
     else:
         ready.assert_not_called()
 
@@ -310,6 +310,7 @@ def test_orchestration_filters_inputs_and_writes_exact_headers(
         writes: bool,
         validate: object,
         taskkill: Path | None,
+        **kwargs: object,
     ) -> object:
         stem = out.stem
         phase = stem.split("-")[0]
@@ -321,7 +322,7 @@ def test_orchestration_filters_inputs_and_writes_exact_headers(
             outcome = "invalid"
         if fault == "quorum" and phase == "propose" and stem != "propose-A":
             outcome = "empty"
-        if fault == "one_vendor" and stem == "propose-A":
+        if fault == "one_vendor" and stem in ("propose-A", "propose-B"):
             outcome = "failed"
         if fault.startswith("judge_") and phase == "judge":
             outcome = fault.removeprefix("judge_")
@@ -335,7 +336,9 @@ def test_orchestration_filters_inputs_and_writes_exact_headers(
     report = debate_files[Path("report.md")]
     lines = report.splitlines()
     assert lines[0:2] == [f"DEBATE: {status}", "ROLE: architect"]
-    proposed = 1 if fault == "quorum" else 3 if fault in ("proposal", "one_vendor") else 4
+    proposed = (
+        1 if fault == "quorum" else 2 if fault == "one_vendor" else 3 if fault == "proposal" else 4
+    )
     critiqued = (
         0
         if fault in ("quorum", "one_vendor", "no_critique")
@@ -388,8 +391,10 @@ def test_canary_stops_next_popen(
     assert capsys.readouterr().out.splitlines()[-1] == "report.md"
 
 
+@pytest.mark.parametrize("vendor", ["codex", "agy"])
 @pytest.mark.parametrize("mode", ["ready", "unready", "timeout", "start_error"])
 def test_readiness_uses_resolved_executable_and_deadline(
+    vendor: str,
     debate: ModuleType,
     debate_files: dict[Path, str],
     monkeypatch: pytest.MonkeyPatch,
@@ -410,10 +415,11 @@ def test_readiness_uses_resolved_executable_and_deadline(
     monkeypatch.setattr(sys.modules["codex_seat"], "kill_group", kill)
     if mode in ("timeout", "start_error"):
         with pytest.raises(subprocess.TimeoutExpired if mode == "timeout" else OSError):
-            debate.vendor_ready("codex", Path("/resolved/codex"))
+            debate.vendor_ready(vendor, Path(f"/resolved/{vendor}"))
     else:
-        assert debate.vendor_ready("codex", Path("/resolved/codex")) is (mode == "ready")
-    assert popen.call_args.args == (["/resolved/codex", "login", "status"],)
+        assert debate.vendor_ready(vendor, Path(f"/resolved/{vendor}")) is (mode == "ready")
+    expected = ["usage"] if vendor == "agy" else ["login", "status"]
+    assert popen.call_args.args == ([f"/resolved/{vendor}", *expected],)
     if mode != "start_error":
         assert process.wait.call_args_list[0].kwargs == {"timeout": 30}
     if mode == "timeout":

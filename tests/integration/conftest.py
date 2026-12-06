@@ -44,7 +44,7 @@ def debate_project(
     (tmp_path / "claude-temp/sessions").mkdir(parents=True)
     (tmp_path / ".claude").mkdir()
     (tmp_path / ".claude/settings.json").write_text(
-        '{"permissions":{"deny":["Read(secret)"]}}', encoding="utf-8"
+        '{"permissions":{"deny":["Read(~/secret)"]}}', encoding="utf-8"
     )
     (tmp_path / "brief.md").write_text("Choose a design café", encoding="utf-8")
     prompts = tmp_path / "prompts"
@@ -59,7 +59,7 @@ def debate_project(
         debate.shutil,
         "which",
         lambda vendor: f"/controlled/{vendor}"
-        if vendor in ("claude", "codex")
+        if vendor in ("claude", "codex", "agy")
         else real_which(vendor),
     )
     monkeypatch.setenv("PYTHONPATH", str(repo_root))
@@ -76,7 +76,7 @@ def debate_project(
         creationflags: int = 0,
         cwd: Path | None = None,
     ) -> subprocess.Popen[str]:
-        if argv[0] not in ("/controlled/claude", "/controlled/codex"):
+        if argv[0] not in ("/controlled/claude", "/controlled/codex", "/controlled/agy"):
             return real_popen(
                 argv,
                 stdin=stdin,

@@ -19,7 +19,7 @@ cannot spawn agents, message each other, or ask the human anything.
   `python3 "$HOME/.claude/scripts/codex_seat.py" tester|reviewer|arch-reviewer --brief <file> --out
   <file> [--stack <name>...]` (role prompts in `.claude/codex/`, one stack section per `--stack`).
   The tester writes only tests; the reviewer and arch-reviewer edit nothing.
-- **debate (Claude + Codex)** — only for a contested question (the `/kasper` skill's step 3):
+- **debate (Claude + Codex + Antigravity)** — only for a contested question (the `/kasper` skill's step 3):
   `python3 "$HOME/.claude/scripts/debate.py" architect --brief <file> --out <file>`; its report
   feeds the architect.
 - **documentor** — `docs/`, README and the local-only `tasks/` docs; docs only.

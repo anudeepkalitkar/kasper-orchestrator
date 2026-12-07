@@ -23,10 +23,11 @@ This repository is KASPER's only home: everything that *is* KASPER sits under `.
 ```mermaid
 flowchart TB
     subgraph repo["this repo (source of truth)"]
-        claude[".claude/ — skills · agents · rules · commands · codex · debate · scripts · sounds"]
+        claude[".claude/ — skills · agents · rules · commands · codex · debate · scripts · sounds · AGENTS.md"]
         inst["install.py"]
     end
     inst -- "copy owned paths, merge settings + ledger, write manifest" --> home["~/.claude/ (installed home)"]
+    inst -- "render AGENTS.md (shared rules)" --> shared["~/.codex/AGENTS.md<br/>~/.gemini/config/plugins/kasper/"]
     subgraph session["one Claude Code session = KASPER"]
         skill["/kasper — skills/kasper/SKILL.md"]
         hooks["hooks via run_hook.py<br/>project_dirs · bash_permission_gate · permission_recorder · autoformat · notify · overnight"]
@@ -35,7 +36,7 @@ flowchart TB
     home --> session
     skill -- "KASPER picks the tier from the allowed set,<br/>Agent tool spawns" --> agents["9 agents (.claude/agents/)<br/>4 developers · triager · architect · documentor · git-workflow · researcher"]
     skill -- "one Bash call" --> seats["codex_seat.py → Codex CLI<br/>tester · reviewer · arch-reviewer<br/>prompts: .claude/codex/ + stacks/"]
-    skill -- "contested question" --> debate["debate.py → claude -p + codex exec<br/>prompts: .claude/debate/"]
+    skill -- "contested question" --> debate["debate.py → claude -p + codex exec + agy -p<br/>prompts: .claude/debate/"]
     hooks -- "reads / writes" --> ledger["permissions-ledger.json (project copy, else home)<br/>+ permission-unknowns.log"]
     session -- "local-only state" --> state["tasks/ · claude-memory/ · claude-temp/<br/>docs/adr/ (public repo)"]
     agents -- "code, docs" --> tree["project working tree"]
@@ -45,7 +46,7 @@ flowchart TB
 ### `install.py` → the home copy
 
 `python3 install.py` (stdlib only, Python 3.12+) copies the **owned paths** — `OWNED_PATHS` =
-`agents codex commands debate rules scripts skills sounds CLAUDE.md` — verbatim from `.claude/`
+`agents codex commands debate rules scripts skills sounds AGENTS.md CLAUDE.md` — verbatim from `.claude/`
 into `~/.claude/`, rendering the interpreter name into hook commands per platform. Two files are
 **merged, never owned**: `.claude/settings.json` (`merge_settings`: KASPER's own hooks replaced,
 `permissions.allow`/`deny` unioned, any other top-level key seeded only when the home lacks it) and
@@ -57,6 +58,17 @@ hashed. `--dry-run` prints the plan; `--status` reports owned-file drift against
 whether the hooks are still wired, and any seeded top-level settings key the home lacks (exit 0
 clean, 1 drift or error); `--uninstall` removes what
 the manifest records, keeping anything edited since.
+
+`AGENTS.md` is also the shared rules for the other two CLIs: `render_shared` writes it,
+relative to the folder the Claude home sits in, to `~/.codex/AGENTS.md` (verbatim) and to an
+Antigravity plugin, `~/.gemini/config/plugins/kasper/` (`rules/AGENTS.md` with
+`trigger: always_on` frontmatter, plus `plugin.json`). Those three files get the same
+backup (under `shared/`), a hash under the manifest's `shared` key — an exact allowlist of
+the three paths — and the same `--status` and `--uninstall` treatment; uninstall prunes only
+the emptied `kasper` plugin directory. A shared path with a symlink in any component below the
+home folder (the leaf included), or one resolving outside it, is refused: install and uninstall
+exit 1 before writing or deleting anything, and `--status` prints `blocked  ~/<path>  <reason>`
+and exits 1.
 
 ### Hooks — `.claude/settings.json` → `.claude/scripts/run_hook.py` → one script
 
@@ -112,13 +124,18 @@ the final message and report path.
 ### Debate — `.claude/scripts/debate.py`
 
 For a contested design question KASPER runs `debate.py architect --brief <file> --out <file>`
-before spawning the architect. Seats are headless, read-only `claude -p` and `codex exec`
-calls: every proposer answers, each critiques the others anonymised, and a judge that never
+before spawning the architect. Seats are headless `claude -p`, `codex exec` and `agy -p`
+calls on three vendors — by default one Codex, one Antigravity and two Claude proposers:
+every proposer answers, each critiques the others anonymised, and a judge that never
 proposed (by default a Claude `fable` seat) writes the answer, dissent recorded. Phase and
 role prompts live in `.claude/debate/`; seat outputs sit in `<out>.d/`. Exit codes 0 complete ·
 1 degraded · 2 bad arguments · 3 vendor unusable or hook canary tripped · 4 judge timeout · 5 no
 answer. The script runs either role, `architect` or `researcher`; only the architect spawn is
 wired to it today — a policy in `docs/design/debate-seats.md`, not a guard in the code.
+Claude and Codex seats are read-only. The Antigravity seat proposes and critiques but never
+judges; it is read-only only by `agy`'s own deny settings — not sandboxed, the accepted risk
+in `.claude/rules/boundaries.md` — and its answer is the last `agent_response` message of
+its stream-json transcript (`docs/design/agy-vendor.md`).
 
 ### Skills and commands
 
@@ -158,7 +175,10 @@ ledger's `grants` and `permission-unknowns.log` when the project has no ledger o
 free except credentials and dotfiles. Network reads are free; writes are deny-by-default with
 three standing exceptions — feature-branch pushes, `gh` operations on the user's own PRs, and
 calls the project's own code makes. The ledger governs what Bash auto-runs; a guard (`ask_words`,
-`ask_patterns`) beats every allow and grant, and a prompt is never worked around. The full rule is
+`ask_patterns`) beats every allow and grant, and a prompt is never worked around. Two scoped
+exceptions: the Codex tester seat may write `/tmp`, and an Antigravity debate seat is not
+sandboxed (it may write under `~/.gemini` and add worktree entries to `.git`); `install.py`
+writes the shared rules outside `~/.claude`, only when the human runs it. The full rule is
 `.claude/rules/boundaries.md`.
 
 ## Where state lives
@@ -171,6 +191,8 @@ calls the project's own code makes. The ledger governs what Bash auto-runs; a gu
 | `claude-memory/` | session memory (`claude-memory/MEMORY.md` index + one file per fact); the harness memory dir links here | never |
 | `claude-temp/sessions/<id>/` | scratch: briefs, seat reports, debate output; overnight's `overnight.count` and `overnight.ended` marker (fallback `claude-temp/overnight-<id>.ended`) | never |
 | `~/.claude/` | the installed copy, manifest, backups; the home ledger's grants and unknowns log; memory links | n/a |
+| `~/.codex/AGENTS.md`, `~/.gemini/config/plugins/kasper/` | the shared rules `install.py` renders from `.claude/AGENTS.md` | n/a |
+| `~/.gemini/` (the rest) | Antigravity's own state a debate seat may leave: conversation history, worktree copies of the repo | n/a |
 
 The SessionStart hook writes the "never" rows into `.git/info/exclude`; nothing sweeps
 `claude-temp/`. The gate is `ruff check . && mypy && pytest tests/unit` (bare `mypy`: `pyproject.toml`

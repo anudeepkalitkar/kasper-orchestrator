@@ -9,3 +9,5 @@ This repo is public: its `docs/adr/` and `tasks/` stay local, never committed. T
 `ruff check . && mypy && pytest tests/unit` — **bare `mypy`**, because mypy's crawl skips
 dot-directories and `pyproject.toml` lists `.claude/scripts` explicitly. Here KASPER's scripts run
 as `python3 .claude/scripts/<x>.py` so the copy under development is the one exercised.
+`.claude/AGENTS.md` is the single source of the Codex and Antigravity global rules
+(`install.py` renders it); it changes with `.claude/rules/`.

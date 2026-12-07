@@ -128,9 +128,9 @@ def debate_files(debate: ModuleType, monkeypatch: pytest.MonkeyPatch) -> dict[Pa
     files = {Path("brief.md"): "Task brief"}
     for name in ("propose", "critique", "judge", "architect", "researcher"):
         files[debate.PROMPT_DIR / f"{name}.md"] = f"Contract {name}"
-    files[Path("/project/.claude/settings.json")] = '{"permissions":{"deny":["Read(secret)"]}}'
+    files[Path("/project/.claude/settings.json")] = '{"permissions":{"deny":["Read(~/secret)"]}}'
 
-    def read(path: Path, encoding: str = "utf-8") -> str:
+    def read(path: Path, encoding: str = "utf-8", errors: str = "strict") -> str:
         if path not in files:
             raise FileNotFoundError(str(path))
         return files[path]
@@ -149,6 +149,7 @@ def debate_files(debate: ModuleType, monkeypatch: pytest.MonkeyPatch) -> dict[Pa
 
     monkeypatch.setattr(Path, "cwd", lambda: Path("/project"))
     monkeypatch.setattr(Path, "home", lambda: Path("/home"))
+    monkeypatch.setattr(Path, "resolve", lambda path: path)
     monkeypatch.setattr(Path, "read_text", read)
     monkeypatch.setattr(Path, "write_text", write)
     monkeypatch.setattr(Path, "unlink", unlink)

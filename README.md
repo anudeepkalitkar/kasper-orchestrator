@@ -16,7 +16,7 @@ next delegation uses it; its frontmatter names that agent's tools, and a body li
 models KASPER may pick for it per spawn — `.claude/rules/model-routing.md` — none pinned), the Codex seat
 prompts in `.claude/codex/` (with one per-stack section in `.claude/codex/stacks/`, appended to a
 seat's prompt by `--stack`), the standing
-rules in `.claude/rules/`, the commands in `.claude/commands/`, the permission ledger, and
+rules in `.claude/rules/` (with their tool-neutral digest for Codex and Antigravity in `.claude/AGENTS.md`), the commands in `.claude/commands/`, the permission ledger, and
 the hook scripts in `.claude/scripts/` (all dispatched through `run_hook.py`). That, the
 installer (`install.py`) with its `tests/` and `pyproject.toml`, the system overview in
 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), the per-feature specs in
@@ -41,7 +41,7 @@ python3 install.py                  # Windows: python install.py
 ```
 
 The installer copies KASPER's own files — `agents/`, `codex/`, `commands/`, `debate/`, `rules/`,
-`scripts/`, `skills/`, `sounds/`, `CLAUDE.md` — out of `.claude/` into your Claude home, `~/.claude/`,
+`scripts/`, `skills/`, `sounds/`, `AGENTS.md`, `CLAUDE.md` — out of `.claude/` into your Claude home, `~/.claude/`,
 and **merges** `settings.json` and `permissions-ledger.json` into whatever is already
 there, so your own keys (the model pin, the theme, your own hooks) and your own allow keys,
 denials and machine-specific grants survive untouched. Any other top-level setting the repo's
@@ -49,7 +49,13 @@ denials and machine-specific grants survive untouched. Any other top-level setti
 limit and then continues — is copied in only when your home lacks that key; a value you already
 set, even `false`, always wins. Anything it would overwrite is
 copied first into `~/.claude/kasper-backup-<timestamp>/`, and everything it wrote is
-recorded in `~/.claude/kasper-manifest.json`.
+recorded in `~/.claude/kasper-manifest.json`. It also renders `.claude/AGENTS.md` — one
+tool-neutral digest of the rules — into `~/.codex/AGENTS.md` for Codex and into an
+Antigravity plugin at `~/.gemini/config/plugins/kasper/`, its only writes outside
+`~/.claude`; those files are backed up, recorded, checked and uninstalled the same way. If any
+part of one of those paths is a symlink, the installer refuses it — install and uninstall exit 1
+having changed nothing, `--status` reports it `blocked` — so a file you link into a dotfiles
+repository stays yours to manage.
 
 - `--dry-run` — print the plan (create / overwrite / unchanged / merge / remove, plus every
   backup it would take) and write nothing at all.
@@ -79,7 +85,10 @@ home copy — but a project copy alone, with nothing installed at home, runs no 
 It needs nothing but **Python 3.12+** and a logged-in `claude` — on an older interpreter
 `install.py` says so and exits 1. The verification seats additionally need the OpenAI Codex
 CLI (`npm install -g @openai/codex`, then `codex login`); without it the seat stops with exit
-code 3 and tells you to sign in. On Windows, Git Bash must be installed: Claude Code runs
+code 3 and tells you to sign in. A debate — run only for a contested design question — also
+needs Google's Antigravity CLI (`agy`) on PATH and signed in; a vendor that is missing or not
+ready stops the debate with exit 3. The Antigravity seat is not sandboxed: see
+`.claude/rules/boundaries.md`. On Windows, Git Bash must be installed: Claude Code runs
 the hook commands through it.
 
 On native Windows the seats need one more step: Codex runs them under a restricted sandbox

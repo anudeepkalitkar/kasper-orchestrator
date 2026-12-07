@@ -7,6 +7,15 @@ replacing them, backs up whatever it is about to change (§6), and records what 
 ``kasper-manifest.json`` (§7). ``--dry-run`` (§8), ``--status`` (§9) and ``--uninstall``
 (§10) read the same manifest.
 
+One owned file, ``AGENTS.md``, is also the tool-neutral digest of the rules for the other two
+CLIs KASPER runs. It is rendered into Codex's global instruction file and into an Antigravity
+plugin's rules (:data:`SHARED_TARGETS`, relative to the folder the Claude home sits in —
+``~`` for the default home) with the same treatment the Claude home gets: an overwritten file
+backed up under ``shared/`` in the run's backup directory, a hash under the manifest's
+``shared`` key, ``behind``/``modified``/``missing`` in ``--status``, and removal of unedited
+files on ``--uninstall``. The manifest's ``shared`` keys are an exact allowlist, so a tampered
+manifest still cannot name a file outside those three.
+
 Stdlib only, by decision: the script has to run on a fresh clone with nothing installed but
 Python. The pure logic — rendering, stripping, merging, hashing, planning — is kept free of
 I/O so the unit tier can exercise it without a disk.
@@ -35,7 +44,7 @@ import subprocess
 import sys
 from collections.abc import Iterable, Mapping
 from pathlib import Path
-from typing import Any, Literal, TextIO, TypedDict
+from typing import Any, Literal, NotRequired, TextIO, TypedDict
 
 #: The floor ADR-0006 §1 pins. Checked here, above the first import that needs it, so an
 #: older interpreter meets one sentence instead of ``ImportError: cannot import name 'UTC'``.
@@ -59,8 +68,41 @@ OWNED_PATHS: tuple[str, ...] = (
     "scripts",
     "skills",
     "sounds",
+    "AGENTS.md",
     "CLAUDE.md",
 )
+
+#: The owned file rendered into the other CLIs' global rules (inert in the Claude home, which
+#: Claude Code does not read as instructions).
+SHARED_SOURCE: str = "AGENTS.md"
+
+#: Where the shared rules land, relative to the user home (the Claude home's parent): Codex's
+#: global instruction file (``~/.codex/AGENTS.md`` — the Codex binary loads a "global
+#: AGENTS.md"; agy's migrate skill names the path; a custom ``$CODEX_HOME`` is not followed)
+#: and a ``kasper`` plugin in Antigravity's global customization root (agy builtin docs,
+#: ``plugins.md``: ``plugins/<name>/plugin.json`` + ``rules/AGENTS.md``).
+SHARED_TARGETS: tuple[str, ...] = (
+    ".codex/AGENTS.md",
+    ".gemini/config/plugins/kasper/plugin.json",
+    ".gemini/config/plugins/kasper/rules/AGENTS.md",
+)
+
+#: The Antigravity plugin directory — the only shared directory uninstall prunes.
+SHARED_PLUGIN_DIR: str = ".gemini/config/plugins/kasper"
+
+#: agy loads a plugin rule only with a trigger; ``always_on`` keeps it in every conversation.
+AGY_RULE_FRONTMATTER: bytes = b"---\ntrigger: always_on\n---\n\n"
+
+#: The plugin manifest, with exactly the fields agy keeps (unknown ones are dropped).
+AGY_PLUGIN: dict[str, str] = {
+    "name": "kasper",
+    "displayName": "KASPER rules",
+    "version": "1.0.0",
+    "description": "Shared coding rules installed by KASPER's install.py.",
+}
+
+#: The backup subdirectory mirroring user-home-relative shared paths.
+_SHARED_BACKUP: str = "shared"
 
 #: The record of one install, written into the Claude home (§7).
 MANIFEST_NAME: str = "kasper-manifest.json"
@@ -123,6 +165,8 @@ class Manifest(TypedDict):
     installed_at: str
     python: str
     files: dict[str, str]
+    #: User-home-relative shared path -> SHA-256; absent in a manifest from before it existed.
+    shared: NotRequired[dict[str, str]]
 
 
 # ------------------------------------------------------------------ pure logic
@@ -150,6 +194,25 @@ def sha256_hex(data: bytes) -> str:
         The 64-character lowercase digest recorded in the manifest.
     """
     return hashlib.sha256(data).hexdigest()
+
+
+def render_shared(agents_md: bytes) -> dict[str, bytes]:
+    """Render the shared rules into each of :data:`SHARED_TARGETS`.
+
+    Args:
+        agents_md: The source ``.claude/AGENTS.md``.
+
+    Returns:
+        User-home-relative path -> bytes: Codex's file verbatim, agy's rule with its
+        ``always_on`` frontmatter, and the agy plugin manifest.
+    """
+    codex_rules, plugin_json, agy_rules = SHARED_TARGETS
+    manifest = json.dumps(AGY_PLUGIN, indent=_JSON_INDENT) + "\n"
+    return {
+        codex_rules: agents_md,
+        plugin_json: manifest.encode("utf-8"),
+        agy_rules: AGY_RULE_FRONTMATTER + agents_md,
+    }
 
 
 def render_hooks(hooks: HookBlock, python: str) -> HookBlock:
@@ -573,7 +636,7 @@ def _write_file(target: Path, content: bytes) -> None:
     removed and a real file takes its place (its content is in the backup already).
 
     Args:
-        target: The destination inside the Claude home.
+        target: The destination inside the Claude home, or one of :data:`SHARED_TARGETS`.
         content: The bytes to write.
     """
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -652,6 +715,99 @@ def _manifest_files(home: Path) -> dict[str, str]:
             raise _ManifestEscape(f"{manifest_path} records {rel!r}, which is outside {home}")
     recorded: dict[str, str] = files
     return recorded
+
+
+def _shared_path(user_home: Path, rel: str) -> Path:
+    """The one containment check for a shared path, run before any read, hash, backup, write,
+    delete or prune of it.
+
+    Unlike the Claude home's lexical check (:func:`_manifest_files`), a shared path sits in
+    directories the user owns — ``~/.codex``, ``~/.gemini`` — so a symlinked component would
+    send a write or a delete anywhere. Every component below ``user_home``, the leaf included
+    and dangling links too, must therefore not be a symlink, and the resolved path must stay
+    inside the resolved ``user_home``. The check is refused, never worked around: a user who
+    links one of these into a dotfiles repository manages that file by hand.
+
+    Args:
+        user_home: The folder the Claude home sits in.
+        rel: One of :data:`SHARED_TARGETS`, or :data:`SHARED_PLUGIN_DIR`.
+
+    Returns:
+        ``user_home / rel``, safe to act on.
+
+    Raises:
+        ValueError: ``rel`` is not on the allowlist (:class:`_ManifestEscape`), a component is a
+            symlink, or the resolved path leaves ``user_home``.
+    """
+    if rel not in SHARED_TARGETS and rel != SHARED_PLUGIN_DIR:
+        raise _ManifestEscape(f"shared path {rel!r} is not one KASPER installs")
+    path = user_home
+    for part in Path(rel).parts:
+        path = path / part
+        if path.is_symlink():
+            raise ValueError(f"{path} is a symlink — refusing to follow it for shared ~/{rel}")
+    if not path.resolve().is_relative_to(user_home.resolve()):
+        raise ValueError(f"{path} resolves outside {user_home} — refusing shared ~/{rel}")
+    return path
+
+
+def _shared_manifest_files(home: Path) -> dict[str, str]:
+    """The user-home-relative path -> SHA-256 map the manifest's ``shared`` key records.
+
+    Each key is a path this script will hash, and may delete, *outside* the Claude home, so
+    it must be one of :data:`SHARED_TARGETS` exactly — any other key is a tampered manifest
+    and is refused outright, never partly obeyed.
+
+    Args:
+        home: The Claude home whose manifest is read.
+
+    Returns:
+        The recorded map; empty when the manifest predates shared rules (no ``shared`` key).
+
+    Raises:
+        ValueError: When ``shared`` is not an object of string hashes, or names a path
+            outside the allowlist (:class:`_ManifestEscape`).
+        OSError: When the manifest cannot be read.
+    """
+    manifest_path = home / MANIFEST_NAME
+    shared = _load_json(manifest_path).get("shared", {})
+    _check_shape(isinstance(shared, dict), manifest_path, "'shared' must be an object")
+    for rel, digest in shared.items():
+        if rel not in SHARED_TARGETS:
+            raise _ManifestEscape(
+                f"{manifest_path} records shared {rel!r}, which KASPER never installs"
+            )
+        _check_shape(
+            isinstance(digest, str), manifest_path, f"the hash of {rel!r} must be a string"
+        )
+    recorded: dict[str, str] = shared
+    return recorded
+
+
+def _shared_source_hashes(home: Path) -> dict[str, str] | None:
+    """Hash the shared files the recorded source checkout would render now.
+
+    Like :func:`_source_hashes`, a source that is gone cannot say whether the shared files are
+    behind; that is skipped, never guessed (``_source_hashes`` has already said why).
+
+    Args:
+        home: The Claude home whose manifest names the source.
+
+    Returns:
+        User-home-relative path -> SHA-256, or None when there is no readable source.
+
+    Raises:
+        ValueError: When the manifest is not valid JSON.
+        OSError: When the manifest cannot be read.
+    """
+    source = _load_json(home / MANIFEST_NAME).get("source")
+    if not isinstance(source, str):
+        return None
+    try:
+        agents_md = (Path(source) / ".claude" / SHARED_SOURCE).read_bytes()
+    except OSError:
+        return None
+    return {rel: sha256_hex(content) for rel, content in render_shared(agents_md).items()}
 
 
 def _previous_manifest_files(home: Path) -> dict[str, str]:
@@ -860,6 +1016,10 @@ def install(
     symlinked ``settings.json`` or ledger, since the atomic replace targets the link itself;
     nothing outside the home is ever written through.
 
+    The shared rules (:data:`SHARED_TARGETS`) are rendered from the owned ``AGENTS.md`` and
+    planned, printed (``~/<path>``), backed up under ``shared/`` and recorded the same way,
+    against the folder the Claude home sits in.
+
     Args:
         source_root: The repository root to install from.
         home: The Claude home to install into; created when absent.
@@ -883,6 +1043,17 @@ def install(
     source = owned_files(source_claude)
     existing = {rel: (home / rel).read_bytes() for rel in source if (home / rel).is_file()}
     plan = plan_files(source, existing)
+
+    user_home = home.parent
+    shared = render_shared(source[SHARED_SOURCE])
+    # Every shared target is checked before anything is read or written, so an unsafe one stops
+    # the whole install with nothing changed — all-or-nothing, as for a corrupt home file.
+    shared_paths = {rel: _shared_path(user_home, rel) for rel in shared}
+    shared_existing = {
+        rel: path.read_bytes() for rel, path in shared_paths.items() if path.is_file()
+    }
+    shared_plan = plan_files(shared, shared_existing)
+    shared_backups = sorted(rel for rel, kind in shared_plan.items() if kind == "overwrite")
 
     previous = _previous_manifest_files(home)
     stale = sorted(rel for rel in previous if rel not in source and (home / rel).is_file())
@@ -910,10 +1081,14 @@ def install(
         print(f"{plan[rel]}  {rel}", file=stream)
     for rel in stale:
         print(f"remove  {rel}", file=stream)
+    for rel in sorted(shared_plan):
+        print(f"{shared_plan[rel]}  ~/{rel}", file=stream)
     print(f"{settings_kind}  {SETTINGS_NAME}", file=stream)
     print(f"{ledger_kind}  {LEDGER_NAME}", file=stream)
     for rel in backup_rels:
         print(f"backup  {rel}", file=stream)
+    for rel in shared_backups:
+        print(f"backup  ~/{rel}", file=stream)
 
     if dry_run:
         print(f"dry run  nothing written to {home}", file=stream)
@@ -921,15 +1096,23 @@ def install(
 
     moment = datetime.now(UTC) if now is None else now
     home.mkdir(parents=True, exist_ok=True)
-    if backup_rels:
+    if backup_rels or shared_backups:
         backup_dir = _backup_dir(home, moment)
         for rel in backup_rels:
             _back_up(home, backup_dir, rel)
+        for rel in shared_backups:
+            # The backup dir is new this run (_backup_dir), so nothing in it can be a link.
+            destination = backup_dir / _SHARED_BACKUP / rel
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes(_shared_path(user_home, rel).read_bytes())
         print(f"backup dir  {backup_dir.name}", file=stream)
 
     for rel, kind in plan.items():
         if kind != "unchanged":
             _write_file(home / rel, source[rel])
+    for rel, kind in shared_plan.items():
+        if kind != "unchanged":
+            _write_file(_shared_path(user_home, rel), shared[rel])
     for rel in stale:
         (home / rel).unlink()
     if stale:
@@ -947,6 +1130,7 @@ def install(
         "installed_at": moment.isoformat(),
         "python": python,
         "files": {rel: sha256_hex(content) for rel, content in source.items()},
+        "shared": {rel: sha256_hex(content) for rel, content in shared.items()},
     }
     _write_json(home / MANIFEST_NAME, manifest)
     return 0
@@ -954,6 +1138,8 @@ def install(
 
 def status(home: Path, out: TextIO | None = None) -> int:
     """Report the installed files, the hook wiring and the seeded settings keys (§9).
+
+    The shared rules the manifest records are judged the same way, printed as ``~/<path>``.
 
     Unlike an install, this mode repairs nothing, so an unreadable manifest is an error
     rather than a warning — reporting a home it cannot read as clean would be a lie.
@@ -981,6 +1167,11 @@ def status(home: Path, out: TextIO | None = None) -> int:
     report = status_report(recorded, _current_hashes(home, recorded), _source_hashes(home))
     for rel in sorted(report):
         print(f"{report[rel]}  {rel}", file=stream)
+    shared_report, blocked = _shared_status(home)
+    for rel in sorted(shared_report):
+        print(f"{shared_report[rel]}  ~/{rel}", file=stream)
+    for rel in sorted(blocked):
+        print(f"blocked  ~/{rel}  {blocked[rel]}", file=stream)
     # Hooks gone from settings means KASPER is installed but not in force: drift, not clean.
     settings_path = home / SETTINGS_NAME
     installed_hooks = _has_kasper_hooks(settings_path)
@@ -994,7 +1185,37 @@ def status(home: Path, out: TextIO | None = None) -> int:
     for key in missing_keys:
         print(f"behind  {key} in {SETTINGS_NAME}", file=stream)
     clean = installed_hooks and not missing_keys
-    return 0 if clean and all(kind == "ok" for kind in report.values()) else 1
+    every_ok = all(kind == "ok" for kind in [*report.values(), *shared_report.values()])
+    return 0 if clean and every_ok and not blocked else 1
+
+
+def _shared_status(home: Path) -> tuple[dict[str, StatusKind], dict[str, str]]:
+    """Judge the shared rules the manifest records, never hashing through a symlink.
+
+    Args:
+        home: The Claude home whose manifest is read.
+
+    Returns:
+        ``(report, blocked)``: the :func:`status_report` of every safe shared path, and each
+        path :func:`_shared_path` refused, with why — reported ``blocked`` and counted as drift.
+
+    Raises:
+        ValueError: When the manifest is corrupt or records a path off the allowlist.
+        OSError: When the manifest cannot be read.
+    """
+    recorded = _shared_manifest_files(home)
+    source = _shared_source_hashes(home)
+    blocked: dict[str, str] = {}
+    for rel in sorted({*recorded, *(source or {})}):
+        try:
+            _shared_path(home.parent, rel)
+        except _ManifestEscape:
+            raise
+        except ValueError as exc:
+            blocked[rel] = str(exc)
+    safe = {rel: digest for rel, digest in recorded.items() if rel not in blocked}
+    safe_source = None if source is None else {r: d for r, d in source.items() if r not in blocked}
+    return status_report(safe, _current_hashes(home.parent, safe), safe_source), blocked
 
 
 def uninstall(home: Path, now: datetime | None = None, out: TextIO | None = None) -> int:
@@ -1003,7 +1224,8 @@ def uninstall(home: Path, now: datetime | None = None, out: TextIO | None = None
     The permissions block and the ledger stay behind by design — the ledger holds the
     user's own per-machine grants — and the report says so. Everything here is conservative:
     a file edited since the install is kept, and a manifest that cannot be read stops the
-    run rather than guessing what it may delete.
+    run rather than guessing what it may delete. The shared rules the manifest records go the
+    same way, then the emptied ``kasper`` plugin directory — never ``~/.codex`` or ``~/.gemini``.
 
     Args:
         home: The Claude home to clean.
@@ -1026,6 +1248,13 @@ def uninstall(home: Path, now: datetime | None = None, out: TextIO | None = None
         return 1
     recorded = _manifest_files(home)
     plan = uninstall_plan(recorded, _current_hashes(home, recorded))
+    user_home = home.parent
+    shared_recorded = _shared_manifest_files(home)
+    # Every shared path and the plugin dir are checked before anything is changed, so an unsafe
+    # one stops the uninstall with nothing removed.
+    for rel in [*shared_recorded, SHARED_PLUGIN_DIR]:
+        _shared_path(user_home, rel)
+    shared_plan = uninstall_plan(shared_recorded, _current_hashes(user_home, shared_recorded))
 
     settings_path = home / SETTINGS_NAME
     if settings_path.is_file():
@@ -1046,6 +1275,12 @@ def uninstall(home: Path, now: datetime | None = None, out: TextIO | None = None
         print(f"{plan[rel]}  {rel}", file=stream)
     for name in OWNED_PATHS:
         _prune_empty_dirs(home / name)
+    for rel in sorted(shared_plan):
+        if shared_plan[rel] == "delete":
+            _shared_path(user_home, rel).unlink()
+        print(f"{shared_plan[rel]}  ~/{rel}", file=stream)
+    # Only the plugin KASPER owns is pruned — never ~/.codex or ~/.gemini themselves.
+    _prune_empty_dirs(_shared_path(user_home, SHARED_PLUGIN_DIR))
     manifest_path.unlink()
 
     print(
@@ -1054,7 +1289,7 @@ def uninstall(home: Path, now: datetime | None = None, out: TextIO | None = None
     print(
         f"keep  {SETTINGS_NAME}  KASPER's hooks are gone; the permissions block stays", file=stream
     )
-    return 1 if any(kind == "keep" for kind in plan.values()) else 0
+    return 1 if "keep" in [*plan.values(), *shared_plan.values()] else 0
 
 
 def main(argv: list[str] | None = None) -> int:

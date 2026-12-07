@@ -26,6 +26,18 @@ grant for one path/one time is not a blanket grant. No `cp`/`mv`/`rm`/redirects 
 + `/tmp` + `$TMPDIR`; `.git/`, `$HOME` and the network blocked — verified 2026-09-16). That `/tmp`
 write is accepted for that seat only.
 
+**A second scoped exception, the human's (2026-12-06):** an **Antigravity (`agy`) debate seat
+is not sandboxed.** `debate.py` runs it as a proposer (and critic), never a judge. Its file
+writes, shell commands and MCP tools are denied through `agy`'s own `--settings` — the tool's
+setting, not an OS sandbox — so a run may still write under `~/.gemini` (conversation history,
+worktree copies of the repository), add worktree entries and `subagent-*` branches to the
+project's `.git`, and use web search. Accepted for the debate proposer role only; any other
+Antigravity role needs a new decision.
+
+**`install.py` writes outside `~/.claude` in two places**, only when the human runs it:
+`~/.codex/AGENTS.md` and the `~/.gemini/config/plugins/kasper/` plugin, both rendered from
+`.claude/AGENTS.md` — the tool-neutral digest of these rules, which changes with them.
+
 ## Network — reads free, writes deny-by-default
 Reads are free: web search/fetch, cloning public repos, downloading packages into the project,
 read-only API calls. **Writes** are publishing (cached, indexed, sometimes paid); standing

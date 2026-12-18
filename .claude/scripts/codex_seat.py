@@ -846,8 +846,9 @@ def agy_exit(seat: Seat, result: debate.CallResult, out: Path, log: Path) -> tup
     try:
         raw = log.read_text(encoding="utf-8", errors="surrogateescape")
     except OSError as exc:
-        # An unread stream proves neither the model nor the steps, so nothing counts.
-        return EXIT_NO_VERDICT, f"agy transcript unreadable: {exc}"
+        # An unread stream proves neither the model nor the steps, and a retry cannot fix
+        # local I/O: agy's own files failing after launch is "unusable", never "no verdict".
+        return EXIT_CODEX_UNUSABLE, f"agy transcript unreadable: {exc}"
     for problem, code in (
         (debate.agy_model_problem(raw), EXIT_CODEX_UNUSABLE),
         (debate.agy_step_problem(raw, AGY_REVIEW_TOOLS), EXIT_NO_VERDICT),
@@ -857,19 +858,32 @@ def agy_exit(seat: Seat, result: debate.CallResult, out: Path, log: Path) -> tup
         try:
             out.unlink(missing_ok=True)
         except OSError as exc:
-            problem = f"{problem}; its report could not be removed: {exc}"
+            return (
+                EXIT_CODEX_UNUSABLE,
+                f"agy run does not count ({problem}) and its report could not be removed:"
+                f" {exc} — {trail}",
+            )
         return code, f"agy run does not count: {problem} — {trail}"
     if result.outcome != "ok":
         return EXIT_NO_VERDICT, f"agy {result.outcome} ({result.detail}) — {trail}"
+    # Read here rather than through ``read_verdict``/``has_report``, which fold an unreadable
+    # file into "no verdict": for agy's own report that is an I/O failure, exit 3.
+    try:
+        report = out.read_text(encoding="utf-8")
+    except OSError as exc:
+        return EXIT_CODEX_UNUSABLE, f"agy report unreadable: {exc} — {trail}"
+    except UnicodeDecodeError:
+        return EXIT_NO_VERDICT, f"agy's report is not valid UTF-8 — {trail}"
     if seat == "arch-reviewer":
-        if has_report(out):
+        if report.strip():
             return 0, ""
         return EXIT_NO_VERDICT, f"agy wrote no report — {trail}"
-    verdict = read_verdict(out, seat)
-    if verdict is None:
-        passing, failing = VERDICT_LINES[seat]
+    passing, failing = VERDICT_LINES[seat]
+    lines = report.splitlines()
+    first_line = lines[0] if lines else ""
+    if first_line not in (passing, failing):
         return EXIT_NO_VERDICT, f"agy wrote no `{passing}` or `{failing}` first line — {trail}"
-    return (EXIT_FAIL_VERDICT if verdict == "fail" else 0), ""
+    return (EXIT_FAIL_VERDICT if first_line == failing else 0), ""
 
 
 def run_agy(

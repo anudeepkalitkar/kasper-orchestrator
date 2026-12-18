@@ -157,7 +157,7 @@ run_seat: project, paths, build_prompt                    → 2 on failure (as t
   --dry-run: print Codex argv, then agy argv; exit 0
   ThreadPoolExecutor(1).submit(run_agy)                   → (code, reason), prints nothing
   Codex requested: "== codex ==" (both only); run_codex() prints as today; in both, its 2 → 3
-  agy result: "== agy ==" (both only); echo agy report; reason on stderr
+  agy result: "== agy ==" (both only); echo agy report (display only: a failed read-back warns on stderr, exit unchanged); reason on stderr
   both: print "SEAT-EXITS codex=<c> agy=<a> merged=<m>"; exit m; else that vendor's code
 ```
 
@@ -198,12 +198,14 @@ There is no new code. Each vendor maps onto the existing table:
 | 0 | approve / non-empty arch report | the same |
 | 1 | `REVIEW: changes` | `REVIEW: changes` |
 | 2 | bad call or input | bad call, the diff hand-off, deny rules, the output preflight (a directory or unwritable location at any of the run's files), `--out .`, an `--attach` symlink loop — all before any child of either vendor starts |
-| 3 | not on PATH, not signed in, not runnable | not on PATH, `agy usage` not ready, no `taskkill`, launch error, an `OSError` on agy's own files after launch (blocked, no retry), non-zero exit other than its own timeout 3, **`agy_model_problem`** |
+| 3 | not on PATH, not signed in, not runnable; under `both` also a Codex 2 after the preflight, or a Codex report that exists but cannot be read (Codex-only: 5) | not on PATH, `agy usage` not ready, no `taskkill`, launch error, an `OSError` on agy's own files after launch (blocked, no retry: `run_call` `failed` with `output unreadable`, or an unreadable transcript or report), non-zero exit other than its own timeout 3, **`agy_model_problem`**, a non-verdict report that could not be removed (the leftover path named) |
 | 4 | timeout | `run_call` `timeout` (our kill or agy's exit 3) |
 | 5 | no verdict / empty report | **`agy_step_problem(raw, AGY_REVIEW_TOOLS)`** (subagent, web search, unlisted tool), `run_call` `empty` (status, denied actions, empty message), no verdict, empty arch report, a framed stdin over `AGY_MAX_PROMPT_BYTES` (never sent) |
 
 The agy order is: `failed` → 3, `timeout` → 4, model problem → 3, step problem → 5, `empty` → 5,
-then the verdict as for Codex (`read_verdict` / `has_report`). A wrong model is 3 (stop) rather
+then the verdict, read from agy's report directly (unreadable → 3, not UTF-8 → 5). Every agy
+exit other than 0 or 1 removes agy's report (`discard_report`), so none survives one; the
+transcript stays. A wrong model is 3 (stop) rather
 than 5 (retry), because it points to configuration, not to one bad run.
 
 **`merge_exits`:** if either code is 1, the result is 1. Otherwise both 0 gives 0. Otherwise the
@@ -222,7 +224,7 @@ result is the first non-zero code, Codex before agy. The arch-reviewer never yie
 | merged 0 | As today. For the arch-reviewer, read both reports. |
 | merged 1 | Re-entry by class using both reports (agy's may be absent). Round +1. Nothing is retried. |
 | either 2 | Fix the call and rerun once. A second 2 → blocked. |
-| Codex 3 | As today. Under `both` it also covers a Codex 2 after the preflight (its own files failing mid-run): blocked, no retry. |
+| Codex 3 | As today. Under `both` it also covers a Codex 2 after the preflight, or an unreadable Codex report: blocked, no retry. |
 | agy 3 | **Blocked.** By day, stop and give the human the reason (not signed in, a launch or own-file failure, or a non-Gemini model). Overnight, park the item. |
 | a vendor's 4 or 5 | Retry that vendor alone (`--vendor codex` or `--vendor agy`, same `--out`, today's remedy for the code). The other vendor's code stands; merge it with the retry's code. A second 4 or 5 from the same vendor → **blocked**. An agy 5 for an oversized prompt (§Spike) is not retried; it is blocked at once. |
 

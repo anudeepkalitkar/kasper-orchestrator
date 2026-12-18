@@ -101,7 +101,9 @@ The findings that rule out a confined seat, each with its evidence (session scra
   A malformed stream — a `step_update` or `result` payload of the wrong shape — is also `empty`
   with its reason; any other failure inside the parse is `empty` with
   `malformed agy stream: <exception type>`, never an exception. A final message that is not valid
-  Unicode (a lone surrogate) is `empty` (`final message is not valid Unicode`).
+  Unicode (a lone surrogate) is `empty` (`final message is not valid Unicode`). A seat file that
+  exists but cannot be stat'd or read is `failed` (`output unreadable: …`), never `empty`: it is
+  no proposal or critique and counts against quorum, and a failed judge ends the debate with 5.
   A deny-rule hit is a tool error inside the turn, not a `denied_actions` entry, so a seat whose
   write was refused still answers.
 

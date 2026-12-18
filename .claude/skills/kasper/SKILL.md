@@ -151,7 +151,7 @@ it may leave state under `~/.gemini` (`rules/boundaries.md`).
 | merged 0 | as above; for the arch-reviewer read both reports |
 | merged 1 | re-entry by class from both reports (agy's may be absent); round +1; nothing retried |
 | either 2 | fix the call, rerun once; a second 2 → blocked |
-| Codex 3 | as above; in a dual run a Codex 2 is reported as 3 (its own files failed mid-run, after the preflight): **blocked**, no retry |
+| Codex 3 | as above; in a dual run a Codex 2 after the preflight, or an unreadable Codex report, is reported as 3: **blocked**, no retry |
 | agy 3 (not ready, a launch or own-file failure, or a non-Gemini model) | **blocked**, no retry |
 | a vendor's 4 or 5 | rerun that vendor alone (`--vendor codex` or `--vendor agy`, same `--out`, the remedy above) and merge its code with the other's, which stands; a second 4 or 5 from it → **blocked**. An agy 5 for a stdin over `AGY_MAX_PROMPT_BYTES` (never sent) is blocked at once |
 

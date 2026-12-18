@@ -29,21 +29,41 @@ script's own location, which for an installed copy is ``~/.claude``. ``--brief``
 outside any repository is refused rather than verified by accident. A timed-out run is
 killed as a whole process group, so no Codex child outlives it.
 
+``--vendor`` (design 030) adds Antigravity (``agy``, Gemini only) as a second ``reviewer`` or
+``arch-reviewer``; the tester is Codex only, and a call without the flag behaves as before.
+``--vendor both`` runs the two CLIs at once, each with its own timeout and process group, and
+``--vendor agy`` runs agy alone (the single-vendor retry). agy cannot run commands, so its
+input travels in its prompt: ``--diff-base REF`` hands a reviewer the committed change
+``REF...HEAD`` (a dirty tree is refused), and each ``--attach PATH`` hands an arch-reviewer one
+document. agy's report lands beside ``--out`` with ``.agy`` before the suffix (``review.md`` →
+``review.agy.md``, transcript ``review.agy.md.log``). A run counts only when its stream reports
+a numbered Gemini model and shows no subagent and no tool outside :data:`AGY_REVIEW_TOOLS`.
+``--vendor both`` ends with ``SEAT-EXITS codex=<c> agy=<a> merged=<m>`` and exits ``<m>``:
+1 when either vendor says ``REVIEW: changes``, 0 only when both exit 0, otherwise the first
+non-zero code, Codex before agy. The report paths are printed last, Codex first.
+
 Usage:
     python3 codex_seat.py tester   --brief <brief.md> --out <report.md>
     python3 codex_seat.py reviewer --brief <brief.md> --out <review.md> --dry-run
     python3 codex_seat.py arch-reviewer --stack python --brief <brief.md> --out <review.md>
+    python3 codex_seat.py reviewer --vendor both --diff-base master --brief <b.md> --out <r.md>
+    python3 codex_seat.py arch-reviewer --vendor both --attach <spec.md> --brief <b.md> \\
+        --out <r.md>
 
-Exit codes:
+Exit codes (per vendor; agy's meaning follows the Codex one where it differs):
     0  tester: the gate is green · reviewer: ``REVIEW: approve`` ·
        arch-reviewer: Codex wrote a non-empty report
     1  tester: the gate is red · reviewer: ``REVIEW: changes``
     2  bad arguments, an unreadable brief/role/stack prompt, an unusable --out path, or
-       a working directory that is not a repository
-    3  Codex is unusable — not signed in, or not on PATH
-    4  the run exceeded --timeout and was killed
+       a working directory that is not a repository · agy: also a vendor flag that does not
+       fit the seat, a failed diff or attachment hand-off, unusable deny rules
+    3  Codex is unusable — not signed in, or not on PATH · agy: not on PATH, ``agy usage``
+       not ready, a launch error or failed run, or a stream whose model is not Gemini
+    4  the run exceeded --timeout and was killed · agy: also its own deadline
     5  tester/reviewer: Codex finished but wrote no parseable verdict line (an empty
-       report included) · arch-reviewer: Codex finished but its report is empty or absent
+       report included) · arch-reviewer: Codex finished but its report is empty or absent ·
+       agy: also a subagent or disallowed tool step, an empty or denied turn, or a prompt
+       over :data:`AGY_MAX_PROMPT_BYTES`, which is never sent
 """
 
 from __future__ import annotations
@@ -57,10 +77,49 @@ import signal
 import subprocess
 import sys
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import IO, Literal
 
+sys.path.insert(0, str(Path(__file__).parent))
+# ``debate`` imports this module back, so its names are read as ``debate.<name>`` at call
+# time only: no module-level statement here may read a ``debate`` attribute.
+import debate  # noqa: E402
+
 Seat = Literal["tester", "reviewer", "arch-reviewer"]
+Vendor = Literal["codex", "agy", "both"]
+
+#: The vendors ``--vendor`` accepts, default first; must match :data:`Vendor`.
+VENDORS: tuple[Vendor, ...] = ("codex", "agy", "both")
+
+#: The tools an agy review seat may use; any other tool step invalidates the run. Provisional:
+#: the seat-run spike (design 030 §Spike) adds only the read-family tools it observes.
+AGY_REVIEW_TOOLS: frozenset[str] = frozenset({"read_file"})
+
+#: The largest agy prompt, in UTF-8 bytes, proven to arrive whole (design 030 §Spike: at about
+#: 0.5 MB agy silently cut stdin to about 191 KB and still reported success). A larger prompt
+#: is never sent.
+AGY_MAX_PROMPT_BYTES: int = 131248
+
+#: Appended to agy's prompt only: it cannot run the commands the role prompt mentions.
+AGY_VENDOR_NOTE: str = """\
+## Vendor note
+You run read-only: no commands, no git, no web search, no subagents, no edits. Any of
+those invalidates your review. Where the sections above say to run `git diff` or another
+command, do not: the change (or the attached documents) is below and is authoritative.
+Read other repository files for context only. Your first-line contract above still holds."""
+
+#: ``git status`` and ``git diff`` read local data; a stuck one must not hang the review.
+GIT_TIMEOUT_SECONDS: int = 60
+
+#: Inserted before the report's suffix to name agy's report beside Codex's.
+AGY_REPORT_INFIX: str = ".agy"
+
+#: agy's seat label in ``debate.Seat``; a review has one agy seat, so it is never shown.
+AGY_SEAT_LABEL: str = "R"
+
+#: A Markdown code fence is at least this many backticks.
+MIN_FENCE_TICKS: int = 3
 
 #: Codex config override on every seat: no sub-threads, so a seat stays one hop (chain law).
 NO_SUBAGENTS: tuple[str, ...] = ("-c", "features.multi_agent=false")
@@ -447,50 +506,179 @@ def has_report(out: Path) -> bool:
         return False
 
 
-def run_seat(
-    seat: Seat,
-    brief: Path,
-    out: Path,
-    timeout: int,
-    dry_run: bool,
-    stacks: Sequence[str] = (),
-) -> int:
-    """Run one seat end to end and return this script's exit code.
+def agy_report_path(out: Path) -> Path:
+    """Name agy's report beside Codex's: ``review.md`` → ``review.agy.md``.
 
-    Codex runs from the repository top level of the current directory — the project KASPER
-    invoked the seat for — so the same script serves the repository copy and the
-    installed home copy.
+    Args:
+        out: The ``--out`` path.
+
+    Returns:
+        The same path with :data:`AGY_REPORT_INFIX` before its suffix.
+    """
+    return out.with_name(f"{out.stem}{AGY_REPORT_INFIX}{out.suffix}")
+
+
+def fence(text: str) -> str:
+    """Wrap text in a backtick fence that nothing inside it can close.
+
+    Args:
+        text: The text to quote verbatim.
+
+    Returns:
+        The text between two fence lines, each one backtick longer than the text's longest
+        backtick run and at least :data:`MIN_FENCE_TICKS` long.
+    """
+    longest = max((len(run) for run in re.findall(r"`+", text)), default=0)
+    ticks = "`" * max(MIN_FENCE_TICKS, longest + 1)
+    body = text.removesuffix("\n")
+    return f"{ticks}\n{body}\n{ticks}"
+
+
+def git_output(project: Path, args: Sequence[str]) -> str:
+    """Run one read-only git command at the project and return its stdout.
+
+    Args:
+        project: The repository top level.
+        args: The git arguments, subcommand first.
+
+    Returns:
+        The command's stdout, decoded as strict UTF-8 with its bytes otherwise unchanged.
+
+    Raises:
+        ValueError: git could not be run, timed out, exited non-zero, or wrote bytes that
+            are not UTF-8.
+    """
+    name = f"git {args[0]}"
+    try:
+        done = subprocess.run(
+            ["git", *args],
+            cwd=project,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=GIT_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise ValueError(f"{name} timed out after {GIT_TIMEOUT_SECONDS}s") from exc
+    except OSError as exc:
+        raise ValueError(f"{name} could not be run: {exc}") from exc
+    if done.returncode != 0:
+        detail = done.stderr.decode("utf-8", "replace").strip()
+        raise ValueError(f"{name} failed (exit {done.returncode}): {detail}")
+    try:
+        return done.stdout.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"{name} output is not valid UTF-8: {exc}") from exc
+
+
+def change_under_review(project: Path, base: str) -> str:
+    """Build the reviewer's prompt section: the committed change ``base...HEAD`` as a patch.
+
+    agy cannot run git, so the change goes into its prompt. A dirty tree is refused, which
+    makes "checkpoint first" a check: Codex then reads the same change with its own
+    ``git diff``. Every option a user's git config could change is pinned on the command line.
+
+    Args:
+        project: The repository top level.
+        base: The mainline ref the task branch is compared with.
+
+    Returns:
+        A ``## Change under review`` section holding the patch in a :func:`fence`.
+
+    Raises:
+        ValueError: ``base`` looks like an option, the tree has uncommitted or untracked
+            files, git failed or timed out, or the change is empty.
+    """
+    if base.startswith("-"):
+        raise ValueError(f"invalid --diff-base {base!r} — a ref cannot start with '-'")
+    status = git_output(
+        project, ["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"]
+    )
+    if status.strip():
+        raise ValueError("the tree is not clean — commit the task branch before a dual review")
+    patch = git_output(
+        project,
+        [
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-relative",
+            f"{base}...HEAD",
+        ],
+    )
+    if not patch.strip():
+        raise ValueError(f"{base}...HEAD is an empty change — nothing to review")
+    return f"## Change under review\n\n{fence(patch)}"
+
+
+def attached(project: Path, paths: Sequence[Path]) -> str:
+    """Build the arch-reviewer's prompt sections: each attached document, quoted whole.
+
+    Args:
+        project: The repository top level.
+        paths: The ``--attach`` paths, relative to the directory the seat was started in.
+
+    Returns:
+        One ``## Attached: <project-relative path>`` section per path, each document in a
+        :func:`fence`, in the order given.
+
+    Raises:
+        ValueError: No path was given, a path resolves (symlinks followed) outside the
+            project, or a document cannot be read as strict UTF-8.
+    """
+    if not paths:
+        raise ValueError("nothing attached — name each document with --attach")
+    root = project.resolve()
+    sections: list[str] = []
+    for path in paths:
+        resolved = path.resolve()
+        if not resolved.is_relative_to(root):
+            raise ValueError(f"--attach {path} is outside the project {root}")
+        try:
+            text = resolved.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise ValueError(f"--attach {path} cannot be read as UTF-8: {exc}") from exc
+        sections.append(f"## Attached: {resolved.relative_to(root).as_posix()}\n\n{fence(text)}")
+    return "\n\n".join(sections)
+
+
+def merge_exits(codex: int, agy: int) -> int:
+    """Merge the two vendors' exit codes into the dual review's one.
+
+    Args:
+        codex: Codex's exit code.
+        agy: agy's exit code.
+
+    Returns:
+        1 when either says ``REVIEW: changes``; 0 only when both are 0 — a Codex approve
+        never certifies a dual review alone; otherwise the first non-zero code, Codex first.
+    """
+    if EXIT_FAIL_VERDICT in (codex, agy):
+        return EXIT_FAIL_VERDICT
+    return codex or agy
+
+
+def run_codex(
+    seat: Seat, project: Path, out: Path, prompt: str, timeout: int, dry_run: bool
+) -> int:
+    """Run the Codex half of a seat and return its exit code.
 
     Args:
         seat: The seat to run.
-        brief: The task brief file.
-        out: Where Codex's final message is captured.
+        project: The repository top level Codex runs from.
+        out: Where Codex's final message is captured, already resolved.
+        prompt: The composed prompt from :func:`build_prompt`.
         timeout: Seconds before the Codex run is killed.
         dry_run: Print the command instead of running it.
-        stacks: Stack prompts to include, in order (see :func:`build_prompt`).
 
     Returns:
         A process exit code as documented in the module docstring.
     """
-    project = find_project_root(Path.cwd())
-    if project is None:
-        print(
-            f"{Path.cwd()} is not inside a repository — run the seat from the project.",
-            file=sys.stderr,
-        )
-        return EXIT_BAD_ARGUMENTS
-    # Resolved now, against the directory the caller started in: Codex runs from the
-    # repository top level, which may be a different directory.
-    brief, out = brief.resolve(), out.resolve()
     # Resolved once, so a Windows ``.cmd`` shim is found and both the sign-in check and
     # the run use the same executable; a dry run does not need Codex installed.
     codex = shutil.which("codex")
-
-    try:
-        argv = codex_argv(seat, out, build_prompt(seat, brief, stacks), codex or "codex")
-    except OSError as exc:
-        print(f"cannot read the seat's prompt: {exc}", file=sys.stderr)
-        return EXIT_BAD_ARGUMENTS
+    argv = codex_argv(seat, out, prompt, codex or "codex")
 
     if dry_run:
         print(describe_argv(argv))
@@ -569,6 +757,306 @@ def run_seat(
     return EXIT_FAIL_VERDICT if verdict == "fail" else 0
 
 
+def agy_review_argv(exe: Path, model: str, out: Path, project: Path) -> list[str]:
+    """Build the agy call for a review seat: the debate seat's argv, same deny set.
+
+    Args:
+        exe: The resolved ``agy`` executable.
+        model: The pinned Gemini model id.
+        out: agy's report path (unused by agy itself; the answer is extracted to it).
+        project: The project root, whose deny rules join the user's.
+
+    Returns:
+        The argv, without the prompt (it goes on stdin).
+
+    Raises:
+        OSError: A settings file exists but cannot be read.
+        ValueError: The deny rules are malformed, empty, or hold a ``Read`` rule agy cannot
+            express — agy is read-only by those rules alone, so none of it is skipped.
+    """
+    deny = debate.load_deny_rules(Path.home(), project)
+    if not deny:
+        raise ValueError("no sensitive-read denies to pass to the agy seat")
+    # The role argument is unused by ``agy_argv``: one deny set serves every role.
+    return debate.agy_argv(exe, debate.Seat("agy", model, AGY_SEAT_LABEL), "architect", out, deny)
+
+
+def agy_exit(seat: Seat, result: debate.CallResult, out: Path, log: Path) -> tuple[int, str]:
+    """Map a finished agy call onto this script's exit codes, in a fixed order.
+
+    ``failed`` → 3, ``timeout`` → 4, a model problem → 3 (configuration, so stop rather than
+    retry), a step problem → 5, ``empty`` → 5, then the verdict as for Codex. A run rejected
+    for its model or a step has its report removed, so a review that does not count cannot
+    be read as one; the transcript stays as evidence.
+
+    Args:
+        seat: ``reviewer`` or ``arch-reviewer``.
+        result: What ``debate.run_call`` classified.
+        out: agy's report.
+        log: agy's transcript.
+
+    Returns:
+        ``(exit code, reason)``; the reason is empty when there is nothing to say.
+    """
+    trail = f"transcript: {log}"
+    if result.outcome == "failed":
+        return EXIT_CODEX_UNUSABLE, f"agy failed ({result.detail}) — {trail}"
+    if result.outcome == "timeout":
+        return EXIT_TIMEOUT, f"agy timed out ({result.detail}) — {trail}"
+    try:
+        raw = log.read_text(encoding="utf-8", errors="surrogateescape")
+    except OSError as exc:
+        # An unread stream proves neither the model nor the steps, so nothing counts.
+        return EXIT_NO_VERDICT, f"agy transcript unreadable: {exc}"
+    for problem, code in (
+        (debate.agy_model_problem(raw), EXIT_CODEX_UNUSABLE),
+        (debate.agy_step_problem(raw, AGY_REVIEW_TOOLS), EXIT_NO_VERDICT),
+    ):
+        if problem is None:
+            continue
+        try:
+            out.unlink(missing_ok=True)
+        except OSError as exc:
+            problem = f"{problem}; its report could not be removed: {exc}"
+        return code, f"agy run does not count: {problem} — {trail}"
+    if result.outcome != "ok":
+        return EXIT_NO_VERDICT, f"agy {result.outcome} ({result.detail}) — {trail}"
+    if seat == "arch-reviewer":
+        if has_report(out):
+            return 0, ""
+        return EXIT_NO_VERDICT, f"agy wrote no report — {trail}"
+    verdict = read_verdict(out, seat)
+    if verdict is None:
+        passing, failing = VERDICT_LINES[seat]
+        return EXIT_NO_VERDICT, f"agy wrote no `{passing}` or `{failing}` first line — {trail}"
+    return (EXIT_FAIL_VERDICT if verdict == "fail" else 0), ""
+
+
+def run_agy(
+    seat: Seat, project: Path, out: Path, prompt: str, model: str, timeout: int
+) -> tuple[int, str]:
+    """Run the agy half of a review seat; print nothing, so it can run beside Codex.
+
+    Args:
+        seat: ``reviewer`` or ``arch-reviewer``.
+        project: The repository top level agy runs from.
+        out: agy's report path (:func:`agy_report_path`), already resolved.
+        prompt: Codex's prompt, the vendor note, then the change or the attachments.
+        model: The pinned Gemini model id.
+        timeout: Seconds before agy's process group is killed.
+
+    Returns:
+        ``(exit code, reason)`` as documented in the module docstring; the reason is empty
+        on a verdict.
+    """
+    size = len(prompt.encode("utf-8"))
+    if size > AGY_MAX_PROMPT_BYTES:
+        # agy cuts an oversized stdin silently and still reports success, so it is not sent.
+        return (
+            EXIT_NO_VERDICT,
+            f"change exceeds the probed input size ({size} > {AGY_MAX_PROMPT_BYTES} bytes)"
+            " — not sent to agy, and a retry cannot help",
+        )
+    found = shutil.which("agy")
+    if found is None:
+        return EXIT_CODEX_UNUSABLE, "agy is not on PATH — install Antigravity's CLI."
+    exe = Path(found)
+    taskkill_path = shutil.which("taskkill") if sys.platform == "win32" else None
+    taskkill = Path(taskkill_path) if taskkill_path else None
+    if sys.platform == "win32" and taskkill is None:
+        return EXIT_CODEX_UNUSABLE, "taskkill not resolved — cannot guarantee a timed-out kill."
+    try:
+        if not debate.vendor_ready("agy", exe, taskkill):
+            return EXIT_CODEX_UNUSABLE, "agy is not ready — `agy usage` failed; sign in, retry."
+    except subprocess.TimeoutExpired:
+        return EXIT_CODEX_UNUSABLE, "agy readiness (`agy usage`) timed out."
+    except OSError as exc:
+        return EXIT_CODEX_UNUSABLE, f"agy is not runnable: {exc}"
+    try:
+        argv = agy_review_argv(exe, model, out, project)
+    except (OSError, ValueError) as exc:
+        return EXIT_BAD_ARGUMENTS, f"cannot build agy's deny rules: {exc}"
+
+    def no_sections(text: str) -> str | None:
+        return None  # a review has no debate sections; its first line is judged afterwards
+
+    log = Path(f"{out}{RUN_LOG_SUFFIX}")
+    try:
+        result = debate.run_call(
+            argv,
+            debate.agy_stdin(prompt),
+            out,
+            log,
+            timeout,
+            True,
+            no_sections,
+            taskkill,
+            extract=debate.extract_agy_response,
+            timeout_exit=debate.AGY_TIMEOUT_EXIT,
+            cwd=project,
+        )
+    except OSError as exc:
+        return EXIT_BAD_ARGUMENTS, f"cannot prepare {out} for this run: {exc}"
+    return agy_exit(seat, result, out, log)
+
+
+def run_seat(
+    seat: Seat,
+    brief: Path,
+    out: Path,
+    timeout: int,
+    dry_run: bool,
+    stacks: Sequence[str] = (),
+    *,
+    vendor: Vendor = "codex",
+    agy_model: str | None = None,
+    diff_base: str | None = None,
+    attach: Sequence[Path] = (),
+) -> int:
+    """Run one seat end to end and return this script's exit code.
+
+    Each vendor runs from the repository top level of the current directory — the project
+    KASPER invoked the seat for — so the same script serves the repository copy and the
+    installed home copy. With agy requested it starts first, on a thread that prints nothing;
+    Codex then runs and prints as always, and agy's result is reported after it. Neither
+    vendor's timeout or failure stops the other.
+
+    Args:
+        seat: The seat to run.
+        brief: The task brief file.
+        out: Where Codex's final message is captured; agy's goes to :func:`agy_report_path`.
+        timeout: Seconds before a vendor's run is killed, counted per vendor.
+        dry_run: Print the command(s) instead of running them.
+        stacks: Stack prompts to include, in order (see :func:`build_prompt`).
+        vendor: ``codex`` (the default, unchanged behaviour), ``agy``, or ``both``.
+        agy_model: agy's Gemini model id; ``debate.DEFAULT_AGY_PROPOSER`` when None.
+        diff_base: The mainline ref whose ``REF...HEAD`` change agy reviews (reviewer).
+        attach: The documents agy judges (arch-reviewer), used when ``diff_base`` is None.
+
+    Returns:
+        A process exit code as documented in the module docstring — for ``both``, the
+        :func:`merge_exits` code.
+    """
+    project = find_project_root(Path.cwd())
+    if project is None:
+        print(
+            f"{Path.cwd()} is not inside a repository — run the seat from the project.",
+            file=sys.stderr,
+        )
+        return EXIT_BAD_ARGUMENTS
+    # Resolved now, against the directory the caller started in: each vendor runs from the
+    # repository top level, which may be a different directory.
+    brief, out = brief.resolve(), out.resolve()
+    try:
+        prompt = build_prompt(seat, brief, stacks)
+    except OSError as exc:
+        print(f"cannot read the seat's prompt: {exc}", file=sys.stderr)
+        return EXIT_BAD_ARGUMENTS
+    if vendor == "codex":
+        return run_codex(seat, project, out, prompt, timeout, dry_run)
+
+    both = vendor == "both"
+    agy_out = agy_report_path(out)
+    model = agy_model or debate.DEFAULT_AGY_PROPOSER
+    try:
+        given = (
+            change_under_review(project, diff_base)
+            if diff_base is not None
+            else attached(project, attach)
+        )
+    except ValueError as exc:
+        print(f"cannot hand agy its input: {exc}", file=sys.stderr)
+        return EXIT_BAD_ARGUMENTS
+    agy_prompt = f"{prompt}\n{AGY_VENDOR_NOTE}\n\n{given}\n"
+
+    if dry_run:
+        try:
+            plan = agy_review_argv(Path(shutil.which("agy") or "agy"), model, agy_out, project)
+        except (OSError, ValueError) as exc:
+            print(f"cannot build agy's deny rules: {exc}", file=sys.stderr)
+            return EXIT_BAD_ARGUMENTS
+        if both:
+            run_codex(seat, project, out, prompt, timeout, dry_run)
+        print(describe_argv([*plan, debate.agy_stdin(agy_prompt)]))
+        return 0
+
+    codex_code: int | None = None
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(run_agy, seat, project, agy_out, agy_prompt, model, timeout)
+        if both:
+            print("== codex ==")
+            codex_code = run_codex(seat, project, out, prompt, timeout, dry_run)
+            print("== agy ==")
+        agy_code, reason = pending.result()
+    if agy_code in (0, EXIT_FAIL_VERDICT):
+        echo_report(agy_out, REVIEWER_ECHO_LINES, note_overflow=True)
+    if reason:
+        print(f"agy {seat}: {debate.safe_text(reason)}", file=sys.stderr)
+    if codex_code is None:
+        return agy_code
+    merged = merge_exits(codex_code, agy_code)
+    print(f"SEAT-EXITS codex={codex_code} agy={agy_code} merged={merged}")
+    return merged
+
+
+def agy_model_id(value: str) -> str:
+    """Validate ``--agy-model`` as a numbered Gemini id (argparse ``type``).
+
+    Args:
+        value: The id given on the command line.
+
+    Returns:
+        The id unchanged.
+
+    Raises:
+        argparse.ArgumentTypeError: The id does not match ``debate.AGY_MODEL_PATTERN`` — a
+            router or another vendor's model.
+    """
+    if not debate.AGY_MODEL_PATTERN.match(value):
+        raise argparse.ArgumentTypeError(
+            f"invalid agy model {value!r} — agy seats take a numbered gemini-<digit> id only"
+        )
+    return value
+
+
+def vendor_problem(
+    seat: Seat,
+    vendor: Vendor,
+    agy_model: str | None,
+    diff_base: str | None,
+    attach: Sequence[Path],
+) -> str | None:
+    """Check that the vendor flags fit the seat, before anything runs.
+
+    Args:
+        seat: The seat requested.
+        vendor: The ``--vendor`` value.
+        agy_model: ``--agy-model``, or None when not given.
+        diff_base: ``--diff-base``, or None when not given.
+        attach: Every ``--attach`` path.
+
+    Returns:
+        ``None`` when the call is consistent, else the one-line refusal.
+    """
+    if vendor == "codex":
+        if agy_model is not None or diff_base is not None or attach:
+            return "--agy-model, --diff-base and --attach need --vendor agy or both"
+        return None
+    if seat == "tester":
+        return "the tester seat runs on Codex only — drop --vendor"
+    if seat == "reviewer":
+        if attach:
+            return "--attach is for the arch-reviewer — a reviewer takes --diff-base"
+        if diff_base is None:
+            return "a reviewer on agy needs --diff-base <mainline>"
+        return None
+    if diff_base is not None:
+        return "--diff-base is for the reviewer — an arch-reviewer takes --attach"
+    if not attach:
+        return "an arch-reviewer on agy needs at least one --attach <document>"
+    return None
+
+
 def parse_args(argv: list[str]) -> argparse.Namespace:
     """Parse the command line for :func:`main`."""
     parser = argparse.ArgumentParser(description="Run a KASPER verification seat on Codex.")
@@ -609,17 +1097,71 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         action="store_true",
         help="Print the codex command and exit without running it.",
     )
+    parser.add_argument(
+        "--vendor",
+        choices=VENDORS,
+        default="codex",
+        help="codex (default) · agy: Antigravity alone, Gemini only · both: the two at once,"
+        " ending with a SEAT-EXITS line. reviewer and arch-reviewer only.",
+    )
+    parser.add_argument(
+        "--agy-model",
+        type=agy_model_id,
+        default=None,
+        metavar="ID",
+        help="agy's model, a numbered gemini-<digit> id (default: the debate's agy proposer).",
+    )
+    parser.add_argument(
+        "--diff-base",
+        default=None,
+        metavar="REF",
+        help="reviewer on agy: the mainline ref; agy is handed REF...HEAD from a clean tree.",
+    )
+    parser.add_argument(
+        "--attach",
+        type=Path,
+        action="append",
+        default=[],
+        metavar="PATH",
+        help="arch-reviewer on agy: a document inside the project to judge; repeatable.",
+    )
     return parser.parse_args(argv)
 
 
 def main(argv: list[str]) -> int:
-    """Run the requested seat, always naming the output path last."""
+    """Run the requested seat, always naming the report paths last, Codex's first.
+
+    Args:
+        argv: The command line without the program name.
+
+    Returns:
+        The seat's exit code, or 2 when the vendor flags do not fit the seat.
+    """
     args = parse_args(argv)
     seat: Seat = args.seat  # argparse `choices` guarantees one of the SEATS literals
+    vendor: Vendor = args.vendor  # argparse `choices` guarantees one of the VENDORS literals
     try:
-        return run_seat(seat, args.brief, args.out, args.timeout, args.dry_run, args.stack)
+        problem = vendor_problem(seat, vendor, args.agy_model, args.diff_base, args.attach)
+        if problem is not None:
+            print(problem, file=sys.stderr)
+            return EXIT_BAD_ARGUMENTS
+        return run_seat(
+            seat,
+            args.brief,
+            args.out,
+            args.timeout,
+            args.dry_run,
+            args.stack,
+            vendor=vendor,
+            agy_model=args.agy_model,
+            diff_base=args.diff_base,
+            attach=args.attach,
+        )
     finally:
-        print(args.out)
+        if vendor != "agy":
+            print(args.out)
+        if vendor != "codex":
+            print(agy_report_path(args.out))
 
 
 if __name__ == "__main__":

@@ -995,14 +995,18 @@ def classify_output(out: Path, started: float, validate: Callable[[str], str | N
         validate: Returns the first offending heading, or ``None``.
 
     Returns:
-        ``empty``, ``invalid``, or ``ok`` with its detail (elapsed seconds for ``ok``).
+        ``empty``, ``invalid``, or ``ok`` with its detail (elapsed seconds for ``ok``); or
+        ``failed`` when the file exists but cannot be read — an I/O failure is never "no
+        output", because the file may hold an answer nobody could check.
     """
     try:
         if out.stat().st_mtime < started - MTIME_SLACK_SECONDS:
             return CallResult("empty", "stale output")
         text = out.read_text(encoding="utf-8")
-    except OSError:
+    except FileNotFoundError:
         return CallResult("empty", "no output")
+    except OSError as exc:
+        return CallResult("failed", safe_text(f"output unreadable: {exc}"))
     except UnicodeDecodeError:
         # Vendor-written bytes: undecodable output is no answer, never replaced characters.
         return CallResult("empty", "output is not valid UTF-8")
@@ -1035,7 +1039,8 @@ def run_call(
     and the call is awaited with ``wait`` — a surviving descendant can never block the
     debate. Outcomes are classified in a fixed order: launch error → ``failed``;
     timeout → ``timeout`` (group killed, bounded wait); non-zero exit → ``failed`` whatever the
-    file holds; missing/blank/stale file → ``empty``; a bad section → ``invalid``; else ``ok``.
+    file holds; an output file that exists but cannot be read → ``failed``;
+    missing/blank/stale file → ``empty``; a bad section → ``invalid``; else ``ok``.
 
     Args:
         argv: The resolved command.

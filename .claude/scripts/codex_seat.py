@@ -92,13 +92,16 @@ Vendor = Literal["codex", "agy", "both"]
 #: The vendors ``--vendor`` accepts, default first; must match :data:`Vendor`.
 VENDORS: tuple[Vendor, ...] = ("codex", "agy", "both")
 
-#: The tools an agy review seat may use; any other tool step invalidates the run. Provisional:
-#: the seat-run spike (design 030 §Spike) adds only the read-family tools it observes.
+#: The tools an agy review seat may use; any other tool step invalidates the run. Settled by the
+#: seat-run spike (design 030 §Spike, 2026-12-18): a reviewer run on a 67 KB diff made 40 tool
+#: steps, every one ``read_file``, so no other read-family tool is allowed until a run needs it.
 AGY_REVIEW_TOOLS: frozenset[str] = frozenset({"read_file"})
 
-#: The largest agy prompt, in UTF-8 bytes, proven to arrive whole (design 030 §Spike: at about
-#: 0.5 MB agy silently cut stdin to about 191 KB and still reported success). A larger prompt
-#: is never sent.
+#: The cap on what is written to agy's stdin, in bytes: the prompt framed as one stream-json
+#: line (``debate.agy_stdin``), which is larger than the prompt it escapes. Conservative — the
+#: probe that arrived whole had a 131248-byte prompt and a 132982-byte stdin (design 030
+#: §Spike; at about 0.5 MB agy silently cut stdin to about 191 KB and still reported success).
+#: A larger stdin is never sent.
 AGY_MAX_PROMPT_BYTES: int = 131248
 
 #: Appended to agy's prompt only: it cannot run the commands the role prompt mentions.
@@ -604,6 +607,8 @@ def change_under_review(project: Path, base: str) -> str:
             "--no-ext-diff",
             "--no-textconv",
             "--no-relative",
+            # The same submodule view as the clean-tree check above, whatever the config says.
+            "--ignore-submodules=none",
             f"{base}...HEAD",
         ],
     )
@@ -632,7 +637,10 @@ def attached(project: Path, paths: Sequence[Path]) -> str:
     root = project.resolve()
     sections: list[str] = []
     for path in paths:
-        resolved = path.resolve()
+        try:
+            resolved = path.resolve()
+        except (OSError, RuntimeError) as exc:  # a symlink loop, by Python version
+            raise ValueError(f"--attach {path} cannot be resolved: {exc}") from exc
         if not resolved.is_relative_to(root):
             raise ValueError(f"--attach {path} is outside the project {root}")
         try:
@@ -757,17 +765,14 @@ def run_codex(
     return EXIT_FAIL_VERDICT if verdict == "fail" else 0
 
 
-def agy_review_argv(exe: Path, model: str, out: Path, project: Path) -> list[str]:
-    """Build the agy call for a review seat: the debate seat's argv, same deny set.
+def agy_deny_rules(project: Path) -> list[str]:
+    """Load and check the deny rules an agy review seat runs under, before anything starts.
 
     Args:
-        exe: The resolved ``agy`` executable.
-        model: The pinned Gemini model id.
-        out: agy's report path (unused by agy itself; the answer is extracted to it).
         project: The project root, whose deny rules join the user's.
 
     Returns:
-        The argv, without the prompt (it goes on stdin).
+        The Claude ``permissions.deny`` rules, proven expressible for agy.
 
     Raises:
         OSError: A settings file exists but cannot be read.
@@ -777,8 +782,43 @@ def agy_review_argv(exe: Path, model: str, out: Path, project: Path) -> list[str
     deny = debate.load_deny_rules(Path.home(), project)
     if not deny:
         raise ValueError("no sensitive-read denies to pass to the agy seat")
+    debate.agy_read_denies(deny, Path.home())
+    return deny
+
+
+def agy_review_argv(exe: Path, model: str, out: Path, deny: Sequence[str]) -> list[str]:
+    """Build the agy call for a review seat: the debate seat's argv, same deny set.
+
+    Args:
+        exe: The resolved ``agy`` executable.
+        model: The pinned Gemini model id.
+        out: agy's report path (unused by agy itself; the answer is extracted to it).
+        deny: The rules from :func:`agy_deny_rules`.
+
+    Returns:
+        The argv, without the prompt (it goes on stdin).
+    """
     # The role argument is unused by ``agy_argv``: one deny set serves every role.
     return debate.agy_argv(exe, debate.Seat("agy", model, AGY_SEAT_LABEL), "architect", out, deny)
+
+
+def prepare_agy_files(out: Path, payload: str) -> None:
+    """Clear agy's earlier report and transcript and prove its files can be written.
+
+    Done before any vendor starts, so an unusable ``--out`` is refused with nothing launched,
+    and a run that stops before agy answers (not on PATH, not signed in, an oversized change)
+    cannot leave an earlier run's report standing as this one's.
+
+    Args:
+        out: agy's report path (:func:`agy_report_path`), already resolved.
+        payload: agy's stdin, written to ``<out>.prompt`` as ``debate.run_call`` will again.
+
+    Raises:
+        OSError: A stale file could not be removed or the prompt file could not be written.
+    """
+    out.unlink(missing_ok=True)
+    Path(f"{out}{RUN_LOG_SUFFIX}").unlink(missing_ok=True)
+    Path(f"{out}{debate.PROMPT_SUFFIX}").write_text(payload, encoding="utf-8")
 
 
 def agy_exit(seat: Seat, result: debate.CallResult, out: Path, log: Path) -> tuple[int, str]:
@@ -833,15 +873,26 @@ def agy_exit(seat: Seat, result: debate.CallResult, out: Path, log: Path) -> tup
 
 
 def run_agy(
-    seat: Seat, project: Path, out: Path, prompt: str, model: str, timeout: int
+    seat: Seat,
+    project: Path,
+    out: Path,
+    payload: str,
+    deny: Sequence[str],
+    model: str,
+    timeout: int,
 ) -> tuple[int, str]:
     """Run the agy half of a review seat; print nothing, so it can run beside Codex.
+
+    Every bad-call refusal (exit 2) is the caller's, made before any vendor starts; from here
+    on a failure is agy's own: 3, 4 or 5.
 
     Args:
         seat: ``reviewer`` or ``arch-reviewer``.
         project: The repository top level agy runs from.
         out: agy's report path (:func:`agy_report_path`), already resolved.
-        prompt: Codex's prompt, the vendor note, then the change or the attachments.
+        payload: agy's stdin — Codex's prompt, the vendor note, then the change or the
+            attachments, framed by ``debate.agy_stdin``.
+        deny: The rules from :func:`agy_deny_rules`.
         model: The pinned Gemini model id.
         timeout: Seconds before agy's process group is killed.
 
@@ -849,7 +900,8 @@ def run_agy(
         ``(exit code, reason)`` as documented in the module docstring; the reason is empty
         on a verdict.
     """
-    size = len(prompt.encode("utf-8"))
+    # Measured on the bytes agy actually reads: the framed line, not the prompt inside it.
+    size = len(payload.encode("utf-8"))
     if size > AGY_MAX_PROMPT_BYTES:
         # agy cuts an oversized stdin silently and still reports success, so it is not sent.
         return (
@@ -872,10 +924,6 @@ def run_agy(
         return EXIT_CODEX_UNUSABLE, "agy readiness (`agy usage`) timed out."
     except OSError as exc:
         return EXIT_CODEX_UNUSABLE, f"agy is not runnable: {exc}"
-    try:
-        argv = agy_review_argv(exe, model, out, project)
-    except (OSError, ValueError) as exc:
-        return EXIT_BAD_ARGUMENTS, f"cannot build agy's deny rules: {exc}"
 
     def no_sections(text: str) -> str | None:
         return None  # a review has no debate sections; its first line is judged afterwards
@@ -883,8 +931,8 @@ def run_agy(
     log = Path(f"{out}{RUN_LOG_SUFFIX}")
     try:
         result = debate.run_call(
-            argv,
-            debate.agy_stdin(prompt),
+            agy_review_argv(exe, model, out, deny),
+            payload,
             out,
             log,
             timeout,
@@ -896,7 +944,9 @@ def run_agy(
             cwd=project,
         )
     except OSError as exc:
-        return EXIT_BAD_ARGUMENTS, f"cannot prepare {out} for this run: {exc}"
+        # The files were proven writable before any vendor started (prepare_agy_files), so
+        # this is the run itself failing on local I/O — agy unusable, not a bad call.
+        return EXIT_CODEX_UNUSABLE, f"agy run failed on its own files ({out}): {exc}"
     return agy_exit(seat, result, out, log)
 
 
@@ -955,10 +1005,12 @@ def run_seat(
     if vendor == "codex":
         return run_codex(seat, project, out, prompt, timeout, dry_run)
 
+    # Every refusal of the call itself (exit 2) is decided here, before a child process of
+    # either vendor exists: the report path, the input hand-off, the deny rules, the files.
     both = vendor == "both"
-    agy_out = agy_report_path(out)
     model = agy_model or debate.DEFAULT_AGY_PROPOSER
     try:
+        agy_out = agy_report_path(out)
         given = (
             change_under_review(project, diff_base)
             if diff_base is not None
@@ -967,22 +1019,33 @@ def run_seat(
     except ValueError as exc:
         print(f"cannot hand agy its input: {exc}", file=sys.stderr)
         return EXIT_BAD_ARGUMENTS
-    agy_prompt = f"{prompt}\n{AGY_VENDOR_NOTE}\n\n{given}\n"
+    payload = debate.agy_stdin(f"{prompt}\n{AGY_VENDOR_NOTE}\n\n{given}\n")
+    try:
+        deny = agy_deny_rules(project)
+    except (OSError, ValueError) as exc:
+        print(f"cannot build agy's deny rules: {exc}", file=sys.stderr)
+        return EXIT_BAD_ARGUMENTS
 
     if dry_run:
-        try:
-            plan = agy_review_argv(Path(shutil.which("agy") or "agy"), model, agy_out, project)
-        except (OSError, ValueError) as exc:
-            print(f"cannot build agy's deny rules: {exc}", file=sys.stderr)
-            return EXIT_BAD_ARGUMENTS
         if both:
             run_codex(seat, project, out, prompt, timeout, dry_run)
-        print(describe_argv([*plan, debate.agy_stdin(agy_prompt)]))
+        plan = agy_review_argv(Path(shutil.which("agy") or "agy"), model, agy_out, deny)
+        print(describe_argv([*plan, payload]))
         return 0
+
+    try:
+        prepare_agy_files(agy_out, payload)
+        if both:
+            # Codex clears its own report again when it starts; doing it here as well means
+            # an ``--out`` Codex cannot replace is refused before agy is running.
+            out.unlink(missing_ok=True)
+    except OSError as exc:
+        print(f"cannot prepare {out} for this run: {exc}", file=sys.stderr)
+        return EXIT_BAD_ARGUMENTS
 
     codex_code: int | None = None
     with ThreadPoolExecutor(max_workers=1) as pool:
-        pending = pool.submit(run_agy, seat, project, agy_out, agy_prompt, model, timeout)
+        pending = pool.submit(run_agy, seat, project, agy_out, payload, deny, model, timeout)
         if both:
             print("== codex ==")
             codex_code = run_codex(seat, project, out, prompt, timeout, dry_run)
@@ -1022,6 +1085,7 @@ def agy_model_id(value: str) -> str:
 def vendor_problem(
     seat: Seat,
     vendor: Vendor,
+    out: Path,
     agy_model: str | None,
     diff_base: str | None,
     attach: Sequence[Path],
@@ -1031,6 +1095,7 @@ def vendor_problem(
     Args:
         seat: The seat requested.
         vendor: The ``--vendor`` value.
+        out: ``--out``; with agy it must name a file (``.`` has no name to derive from).
         agy_model: ``--agy-model``, or None when not given.
         diff_base: ``--diff-base``, or None when not given.
         attach: Every ``--attach`` path.
@@ -1042,6 +1107,8 @@ def vendor_problem(
         if agy_model is not None or diff_base is not None or attach:
             return "--agy-model, --diff-base and --attach need --vendor agy or both"
         return None
+    if not out.name:
+        return f"--out {out} names no file — agy's report is written beside it"
     if seat == "tester":
         return "the tester seat runs on Codex only — drop --vendor"
     if seat == "reviewer":
@@ -1140,11 +1207,13 @@ def main(argv: list[str]) -> int:
     args = parse_args(argv)
     seat: Seat = args.seat  # argparse `choices` guarantees one of the SEATS literals
     vendor: Vendor = args.vendor  # argparse `choices` guarantees one of the VENDORS literals
+    problem = vendor_problem(seat, vendor, args.out, args.agy_model, args.diff_base, args.attach)
+    if problem is not None:
+        # Refused before agy's report path is known to exist, so only ``--out`` is named.
+        print(problem, file=sys.stderr)
+        print(args.out)
+        return EXIT_BAD_ARGUMENTS
     try:
-        problem = vendor_problem(seat, vendor, args.agy_model, args.diff_base, args.attach)
-        if problem is not None:
-            print(problem, file=sys.stderr)
-            return EXIT_BAD_ARGUMENTS
         return run_seat(
             seat,
             args.brief,

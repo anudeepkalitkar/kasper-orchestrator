@@ -229,3 +229,130 @@ def test_real_run_call_with_fake_child(
     assert code == expected
     if mode in ("model", "subagent"):
         assert not out.exists()
+
+
+@pytest.mark.parametrize(
+    "failure,expected",
+    [("stat", 3), ("read", 3), ("exit", 3), ("timeout", 4),
+     ("model", 3), ("step", 5), ("write", 3), ("no_verdict", 5)],
+)
+@pytest.mark.parametrize("removal_denied", [False, True])
+def test_real_classification_discards_rejected_report(
+    codex_seat: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    failure: str, expected: int, removal_denied: bool,
+) -> None:
+    """Actual run_call failures remove vendor answers or identify the blocked leftover."""
+    out = tmp_path / "review.agy.md"
+    log = Path(f"{out}.log")
+    raw = agy_events("REVIEW: approve" if failure != "no_verdict" else "No verdict")
+    if failure == "model":
+        raw = raw.replace("gemini-4-neon-high", "claude-sonnet")
+    if failure == "step":
+        raw += json.dumps({"event": "step_update", "step_update": {"tool_name": "search_web"}})
+    monkeypatch.setattr(codex_seat.shutil, "which", lambda name: f"/fake/{name}")
+    monkeypatch.setattr(codex_seat.debate, "vendor_ready", Mock(return_value=True))
+    stat, read, unlink, write = Path.stat, Path.read_text, Path.unlink, Path.write_text
+    launched = False
+
+    def failing_stat(path: Path, *, follow_symlinks: bool = True) -> object:
+        if launched and path == out and failure == "stat":
+            raise PermissionError("stat denied")
+        return stat(path, follow_symlinks=follow_symlinks)
+
+    def failing_read(path: Path, encoding: str = "utf-8", errors: str = "strict") -> str:
+        if launched and path == out and failure == "read":
+            raise PermissionError("read denied")
+        return read(path, encoding=encoding, errors=errors)
+
+    def failing_unlink(path: Path, missing_ok: bool = False) -> None:
+        if launched and path == out and removal_denied:
+            raise PermissionError("removal denied")
+        unlink(path, missing_ok=missing_ok)
+
+    def failing_write(
+        path: Path, data: str, encoding: str = "utf-8", errors: str = "strict",
+        newline: str | None = None,
+    ) -> int:
+        if launched and path == out and failure == "write":
+            raise PermissionError("write denied")
+        return write(path, data, encoding=encoding, errors=errors, newline=newline)
+
+    def launch(*args: object, **kwargs: object) -> Mock:
+        nonlocal launched
+        out.write_text("REVIEW: approve", encoding="utf-8")
+        log.write_text(raw, encoding="utf-8")
+        launched = True
+        return Mock(wait=Mock(return_value={"exit": 7, "timeout": 3}.get(failure, 0)))
+
+    monkeypatch.setattr(codex_seat.debate.codex_seat, "launch", launch)
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "stat", failing_stat)
+        patch.setattr(Path, "read_text", failing_read)
+        patch.setattr(Path, "unlink", failing_unlink)
+        patch.setattr(Path, "write_text", failing_write)
+        code, reason = codex_seat.run_agy(
+            "reviewer", tmp_path, out, "payload", ["Read"], "gemini-4-neon-high", 7
+        )
+    assert code == (3 if removal_denied else expected)
+    assert codex_seat.merge_exits(0, code) != 0
+    if removal_denied:
+        assert out.exists()
+        assert str(out) in reason
+        assert "could not be removed" in reason
+    else:
+        assert not out.exists()
+
+
+@pytest.mark.parametrize("vendor,expected", [("both", 3), ("codex", 5)])
+@pytest.mark.parametrize("operation", ["stat", "read"])
+def test_codex_unreadable_report_uses_real_vendor_classification(
+    codex_seat: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str], vendor: str, expected: int, operation: str,
+) -> None:
+    """A real Codex reader failure blocks dual approval but preserves standalone exit five."""
+    out = tmp_path / "review.md"
+    monkeypatch.setattr(codex_seat, "find_project_root", Mock(return_value=tmp_path))
+    monkeypatch.setattr(codex_seat, "build_prompt", Mock(return_value="Review"))
+    monkeypatch.setattr(codex_seat, "change_under_review", Mock(return_value="Patch"))
+    monkeypatch.setattr(codex_seat, "agy_deny_rules", Mock(return_value=["Read"]))
+    monkeypatch.setattr(codex_seat, "run_agy", Mock(return_value=(0, "")))
+    monkeypatch.setattr(codex_seat.shutil, "which", lambda name: f"/fake/{name}")
+    monkeypatch.setattr(codex_seat, "is_logged_in", Mock(return_value=True))
+    read, read_bytes, stat = Path.read_text, Path.read_bytes, Path.stat
+    launched = False
+
+    def launch(*args: object, **kwargs: object) -> Mock:
+        nonlocal launched
+        out.write_text("REVIEW: approve", encoding="utf-8")
+        launched = True
+        return Mock(wait=Mock(return_value=0))
+
+    def denied_read(path: Path, encoding: str = "utf-8", errors: str = "strict") -> str:
+        if launched and path == out:
+            raise PermissionError("read denied")
+        return read(path, encoding=encoding, errors=errors)
+
+    def denied_bytes(path: Path) -> bytes:
+        if launched and path == out:
+            raise PermissionError("read denied")
+        return read_bytes(path)
+
+    def denied_stat(path: Path, *, follow_symlinks: bool = True) -> object:
+        if launched and path == out and operation == "stat":
+            raise PermissionError("stat denied")
+        return stat(path, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(codex_seat, "launch", launch)
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "read_text", denied_read)
+        patch.setattr(Path, "read_bytes", denied_bytes)
+        patch.setattr(Path, "stat", denied_stat)
+        code = codex_seat.run_seat(
+            "reviewer", tmp_path / "brief.md", out, 7, False,
+            vendor=vendor, diff_base="master" if vendor == "both" else None,
+        )
+    assert code == expected
+    output = capsys.readouterr()
+    if vendor == "both":
+        assert "SEAT-EXITS codex=3 agy=0 merged=3" in output.out
+        assert f"do not read {out}" in output.err

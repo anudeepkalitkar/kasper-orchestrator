@@ -544,3 +544,41 @@ def test_all_outputs_cleared_and_probed_before_submission(
     ) == 0
     codex.assert_called_once()
     agy.assert_called_once()
+
+
+@pytest.mark.parametrize("code,report", [(0, "REVIEW: approve"), (1, "REVIEW: changes")])
+def test_echo_read_failure_warns_without_changing_verdict(
+    codex_seat: ModuleType, debate_files: dict[Path, str],
+    review_vendors: tuple[Mock, Mock], monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str], code: int, report: str,
+) -> None:
+    """Display-only failure after real verdict classification keeps that verdict and warns."""
+    read = Path.read_text
+    classified = False
+    out = Path("review.agy.md")
+
+    def agy(*args: object) -> tuple[int, str]:
+        nonlocal classified
+        debate_files[out] = report
+        log = Path(f"{out}.log")
+        debate_files[log] = agy_events(report)
+        result = codex_seat.debate.classify_output(out, 100.0, Mock(return_value=None))
+        vendor_code, reason = codex_seat.agy_exit("reviewer", result, out, log)
+        classified = True
+        return int(vendor_code), str(reason)
+
+    def unreadable(path: Path, encoding: str = "utf-8", errors: str = "strict") -> str:
+        if classified and path == out:
+            raise PermissionError("display denied")
+        return read(path, encoding=encoding, errors=errors)
+
+    review_vendors[1].side_effect = agy
+    monkeypatch.setattr(Path, "read_text", unreadable)
+    assert codex_seat.run_seat(
+        "reviewer", Path("brief.md"), Path("review.md"), 7, False,
+        vendor="agy", diff_base="master",
+    ) == code
+    assert capsys.readouterr().err.splitlines() == [
+        f"warning: agy's report could not be echoed — read {out}"
+    ]
+    assert codex_seat.echo_report(out, 10, note_overflow=True) is False

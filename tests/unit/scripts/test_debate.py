@@ -528,7 +528,7 @@ def test_windows_taskkill_is_bounded_and_failure_reaches_call_result(
     monkeypatch.setattr(debate, "sys", SimpleNamespace(platform="win32"))
     process = Mock(pid=123, stdout=Mock())
     process.wait.side_effect = [subprocess.TimeoutExpired("seat", 3), 0]
-    monkeypatch.setattr(debate, "launch", Mock(return_value=process))
+    monkeypatch.setattr(debate.codex_seat, "launch", Mock(return_value=process))
     run = Mock(return_value=Mock(returncode=1 if fault == "nonzero" else 0))
     if fault == "timeout":
         run.side_effect = subprocess.TimeoutExpired("taskkill", 10)
@@ -580,7 +580,7 @@ def test_posix_group_kill_and_wait_are_bounded(
     process.wait.return_value = 0
     if wait_timeout:
         process.wait.side_effect = subprocess.TimeoutExpired("child", 10)
-    detail = debate.kill_and_wait(process, None)
+    detail = debate.codex_seat.kill_and_wait(process, None)
     killpg.assert_called_once_with(123, signal.SIGKILL)
     process.wait.assert_called_once_with(timeout=10)
     process.communicate.assert_not_called()
@@ -601,7 +601,7 @@ def test_call_records_surviving_child_without_another_wait(
         subprocess.TimeoutExpired("seat", 3),
         subprocess.TimeoutExpired("cleanup", 10),
     ]
-    monkeypatch.setattr(debate, "launch", Mock(return_value=process))
+    monkeypatch.setattr(debate.codex_seat, "launch", Mock(return_value=process))
     monkeypatch.setattr(
         sys.modules["codex_seat"], "kill_group", Mock(return_value="taskkill exit 1")
     )
@@ -629,7 +629,7 @@ def test_readiness_surviving_child_is_reported_without_another_wait(
     process = Mock(stdin=None, stdout=None, stderr=None)
     deadline = subprocess.TimeoutExpired("ready", 30)
     process.wait.side_effect = [deadline, subprocess.TimeoutExpired("drain", 10)]
-    monkeypatch.setattr(debate, "launch", Mock(return_value=process))
+    monkeypatch.setattr(debate.codex_seat, "launch", Mock(return_value=process))
     monkeypatch.setattr(sys.modules["codex_seat"], "kill_group", Mock(return_value=None))
     with pytest.raises(subprocess.TimeoutExpired) as caught:
         debate.vendor_ready("codex", Path("/resolved/codex"))

@@ -38,7 +38,9 @@ def answer(phase: str, role: str = "architect") -> str:
 
 def agy_events(text: str, *, denied: bool = False, result: bool = True) -> str:
     """Build a transcript with interim chatter, final chunks and another conversation."""
-    events: list[dict[str, object]] = []
+    events: list[dict[str, object]] = [
+        {"event": "init", "init": {"model": "gemini-4-neon-high"}}
+    ]
     for conversation, index, delta in (
         ("main", 0, "Interim chatter"),
         ("main", 2, text[:5]),

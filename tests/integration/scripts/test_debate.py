@@ -95,7 +95,7 @@ def test_stale_report_and_seat_files_cannot_certify_empty_run(
     assert "REASON: 0 valid proposals from 0 vendors" in report
     assert "OLD ANSWER" not in report
     assert report.count("propose empty (no output)") == 3
-    assert "propose empty (no result event)" in report
+    assert "propose empty (no init model)" in report
     assert "CALLS: 4/9" in report
     # Claude stdout is now opened before launch: empty new captures are expected,
     # but no previous answer, unrun critique, or judge may survive the probe.
@@ -365,7 +365,7 @@ def test_hostile_vendor_diagnostic_cannot_forge_report(
     if vendor == "agy":
         (debate_project / "mode.txt").write_text("hostile_status", encoding="utf-8")
     else:
-        launch = debate.launch
+        launch = debate.codex_seat.launch
         injected: list[str] = []
 
         def hostile_launch(argv: list[str], **kwargs: object) -> object:
@@ -374,7 +374,7 @@ def test_hostile_vendor_diagnostic_cannot_forge_report(
                 raise OSError(hostile)
             return launch(argv, **kwargs)
 
-        monkeypatch.setattr(debate, "launch", hostile_launch)
+        monkeypatch.setattr(debate.codex_seat, "launch", hostile_launch)
     assert debate.main(ARGS) == 1
     report = (debate_project / "report.md").read_bytes().decode("utf-8", errors="strict")
     headers = [

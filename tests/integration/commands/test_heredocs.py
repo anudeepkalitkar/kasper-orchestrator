@@ -41,6 +41,9 @@ def test_documented_message_file_passes_literal_text(
     shutil.copyfile(repo_root / ".claude/scripts/project_dirs.py", scripts / "project_dirs.py")
     name = "git_checkpoint" if command == "checkpoint" else "new_task"
     shutil.copyfile(repo_root / f".claude/scripts/{name}.py", scripts / f"{name}.py")
+    if command == "checkpoint":
+        # The checkpoint CLI imports mainline resolution from new_task.
+        shutil.copyfile(repo_root / ".claude/scripts/new_task.py", scripts / "new_task.py")
     # A regression must record destructive shell execution, never actually perform it.
     bin_dir = checkpoint_repo / "fake-bin"
     bin_dir.mkdir()

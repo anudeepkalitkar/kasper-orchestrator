@@ -802,23 +802,46 @@ def agy_review_argv(exe: Path, model: str, out: Path, deny: Sequence[str]) -> li
     return debate.agy_argv(exe, debate.Seat("agy", model, AGY_SEAT_LABEL), "architect", out, deny)
 
 
-def prepare_agy_files(out: Path, payload: str) -> None:
-    """Clear agy's earlier report and transcript and prove its files can be written.
-
-    Done before any vendor starts, so an unusable ``--out`` is refused with nothing launched,
-    and a run that stops before agy answers (not on PATH, not signed in, an oversized change)
-    cannot leave an earlier run's report standing as this one's.
+def output_paths(out: Path, agy_out: Path, both: bool) -> list[Path]:
+    """List every file a run with agy will write, so all of them are checked up front.
 
     Args:
-        out: agy's report path (:func:`agy_report_path`), already resolved.
-        payload: agy's stdin, written to ``<out>.prompt`` as ``debate.run_call`` will again.
+        out: Codex's report path, already resolved.
+        agy_out: agy's report path (:func:`agy_report_path`).
+        both: True when Codex runs too.
+
+    Returns:
+        agy's report, transcript and prompt file, preceded by Codex's report and transcript
+        when it runs.
+    """
+    codex_files = [out, Path(f"{out}{RUN_LOG_SUFFIX}")] if both else []
+    return [
+        *codex_files,
+        agy_out,
+        Path(f"{agy_out}{RUN_LOG_SUFFIX}"),
+        Path(f"{agy_out}{debate.PROMPT_SUFFIX}"),
+    ]
+
+
+def probe_outputs(paths: Sequence[Path]) -> None:
+    """Clear each output file of an earlier run and prove it can be created here.
+
+    Done before any vendor starts, so an unusable path (a directory in a file's place, an
+    unwritable folder) is refused with nothing launched, and a run that stops before a vendor
+    answers cannot leave an earlier run's report standing as this one's. Nothing is left
+    behind: each vendor creates its own files when it runs.
+
+    Args:
+        paths: The files the run will write (:func:`output_paths`).
 
     Raises:
-        OSError: A stale file could not be removed or the prompt file could not be written.
+        OSError: A file could not be removed or created.
     """
-    out.unlink(missing_ok=True)
-    Path(f"{out}{RUN_LOG_SUFFIX}").unlink(missing_ok=True)
-    Path(f"{out}{debate.PROMPT_SUFFIX}").write_text(payload, encoding="utf-8")
+    for path in paths:
+        path.unlink(missing_ok=True)
+        with path.open("w", encoding="utf-8"):
+            pass
+        path.unlink()
 
 
 def agy_exit(seat: Seat, result: debate.CallResult, out: Path, log: Path) -> tuple[int, str]:
@@ -958,7 +981,7 @@ def run_agy(
             cwd=project,
         )
     except OSError as exc:
-        # The files were proven writable before any vendor started (prepare_agy_files), so
+        # The files were proven writable before any vendor started (probe_outputs), so
         # this is the run itself failing on local I/O — agy unusable, not a bad call.
         return EXIT_CODEX_UNUSABLE, f"agy run failed on its own files ({out}): {exc}"
     return agy_exit(seat, result, out, log)
@@ -1048,13 +1071,9 @@ def run_seat(
         return 0
 
     try:
-        prepare_agy_files(agy_out, payload)
-        if both:
-            # Codex clears its own report again when it starts; doing it here as well means
-            # an ``--out`` Codex cannot replace is refused before agy is running.
-            out.unlink(missing_ok=True)
+        probe_outputs(output_paths(out, agy_out, both))
     except OSError as exc:
-        print(f"cannot prepare {out} for this run: {exc}", file=sys.stderr)
+        print(f"cannot prepare the output files beside {out}: {exc}", file=sys.stderr)
         return EXIT_BAD_ARGUMENTS
 
     codex_code: int | None = None
@@ -1063,6 +1082,11 @@ def run_seat(
         if both:
             print("== codex ==")
             codex_code = run_codex(seat, project, out, prompt, timeout, dry_run)
+            if codex_code == EXIT_BAD_ARGUMENTS:
+                # The call and every output path were validated before either vendor started,
+                # so the only 2 Codex can still return is its own files failing mid-run, after
+                # its sign-in check and beside a running agy: not a bad call — Codex unusable.
+                codex_code = EXIT_CODEX_UNUSABLE
             print("== agy ==")
         agy_code, reason = pending.result()
     if agy_code in (0, EXIT_FAIL_VERDICT):

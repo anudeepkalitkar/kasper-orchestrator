@@ -1061,7 +1061,9 @@ def run_call(
     log.unlink(missing_ok=True)
     # The prompt goes in through a file, not a pipe: no writer thread, nothing to block on.
     prompt_file = Path(f"{out}{PROMPT_SUFFIX}")
-    prompt_file.write_text(prompt, encoding="utf-8")
+    # No newline translation: the CLI must read exactly the bytes the caller measured (a
+    # Windows text-mode write would turn each ``\n`` into ``\r\n``).
+    prompt_file.write_text(prompt, encoding="utf-8", newline="")
     started = time.time()
     with ExitStack() as files:
         stdin = files.enter_context(prompt_file.open(encoding="utf-8"))

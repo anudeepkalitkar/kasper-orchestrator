@@ -392,3 +392,155 @@ def test_diff_argv_is_config_independent(
     for call in run.call_args_list:
         assert call.kwargs["cwd"] == Path("/project")
         assert call.kwargs["timeout"] == 60
+
+
+@pytest.fixture
+def review_vendors(
+    codex_seat: ModuleType, debate_files: dict[Path, str], monkeypatch: pytest.MonkeyPatch
+) -> tuple[Mock, Mock]:
+    """Supply valid review inputs and record vendor submissions without any child I/O."""
+    monkeypatch.setattr(codex_seat, "find_project_root", Mock(return_value=Path("/project")))
+    monkeypatch.setattr(codex_seat, "build_prompt", Mock(return_value="Review contract"))
+    monkeypatch.setattr(codex_seat, "change_under_review", Mock(return_value="Patch"))
+    monkeypatch.setattr(codex_seat, "agy_deny_rules", Mock(return_value=["Read"]))
+    codex, agy = Mock(return_value=0), Mock(return_value=(0, ""))
+    monkeypatch.setattr(codex_seat, "run_codex", codex)
+    monkeypatch.setattr(codex_seat, "run_agy", agy)
+    return codex, agy
+
+
+@pytest.mark.parametrize(
+    "filename",
+    ["review.md", "review.md.log", "review.agy.md", "review.agy.md.log", "review.agy.md.prompt"],
+)
+@pytest.mark.parametrize("failure", ["directory", "unwritable"])
+def test_each_output_refused_before_either_vendor(
+    codex_seat: ModuleType,
+    review_vendors: tuple[Mock, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+    filename: str,
+    failure: str,
+) -> None:
+    """Every output must be removable and creatable before either vendor is submitted."""
+    bad = Path(filename)
+    unlink = Path.unlink
+    open_file = Path.open
+
+    def remove(path: Path, missing_ok: bool = False) -> None:
+        if path == bad and failure == "directory":
+            raise IsADirectoryError(str(path))
+        unlink(path, missing_ok=missing_ok)
+
+    def create(path: Path, mode: str, *, encoding: str) -> object:
+        if path == bad and failure == "unwritable":
+            raise PermissionError(str(path))
+        return open_file(path, mode, encoding=encoding)
+
+    monkeypatch.setattr(Path, "unlink", remove)
+    monkeypatch.setattr(Path, "open", create)
+    assert codex_seat.run_seat(
+        "reviewer", Path("brief.md"), Path("review.md"), 7, False,
+        vendor="both", diff_base="master",
+    ) == 2
+    for vendor in review_vendors:
+        vendor.assert_not_called()
+    codex_seat.subprocess.Popen.assert_not_called()
+
+
+@pytest.mark.parametrize("vendor,expected", [("both", 3), ("codex", 2)])
+def test_codex_late_refusal_classification(
+    codex_seat: ModuleType,
+    review_vendors: tuple[Mock, Mock],
+    capsys: pytest.CaptureFixture[str],
+    vendor: str,
+    expected: int,
+) -> None:
+    """A late Codex two blocks a dual run with three; a standalone call retains two."""
+    codex, agy = review_vendors
+    codex.return_value = 2
+    assert codex_seat.run_seat(
+        "reviewer", Path("brief.md"), Path("review.md"), 7, False,
+        vendor=vendor, diff_base="master" if vendor == "both" else None,
+    ) == expected
+    codex.assert_called_once()
+    if vendor == "both":
+        agy.assert_called_once()
+        assert "SEAT-EXITS codex=3 agy=0 merged=3" in capsys.readouterr().out
+    else:
+        agy.assert_not_called()
+
+
+@pytest.mark.parametrize("extra", [0, 1])
+def test_newline_payload_cap_through_run_call(
+    codex_seat: ModuleType,
+    debate_files: dict[Path, str],
+    debate_newlines: dict[Path, str | None],
+    monkeypatch: pytest.MonkeyPatch,
+    extra: int,
+) -> None:
+    """The exact UTF-8 cap including its final newline reaches stdin unchanged; excess stops."""
+    cap = codex_seat.AGY_MAX_PROMPT_BYTES
+    payload = "é" * ((cap - 2) // 2) + "x" * (1 + extra) + "\n"
+    assert len(payload.encode("utf-8")) == cap + extra
+    ready = Mock(return_value=True)
+    monkeypatch.setattr(codex_seat.debate, "vendor_ready", ready)
+    sent: list[bytes] = []
+
+    def launch(*args: object, **kwargs: object) -> Mock:
+        stdin = kwargs["stdin"]
+        assert hasattr(stdin, "read")
+        sent.append(stdin.read().encode("utf-8"))
+        debate_files[Path("out.log")] = agy_events("REVIEW: approve")
+        return Mock(wait=Mock(return_value=0))
+
+    child = Mock(side_effect=launch)
+    monkeypatch.setattr(codex_seat.debate.codex_seat, "launch", child)
+    assert run_agy(codex_seat, payload) == (0 if extra == 0 else 5)
+    if extra:
+        ready.assert_not_called()
+        child.assert_not_called()
+        assert Path("out.prompt") not in debate_files
+    else:
+        child.assert_called_once()
+        assert debate_newlines[Path("out.prompt")] == ""
+        assert debate_files[Path("out.prompt")].encode("utf-8") == payload.encode("utf-8")
+        assert sent == [payload.encode("utf-8")]
+
+
+def test_all_outputs_cleared_and_probed_before_submission(
+    codex_seat: ModuleType,
+    debate_files: dict[Path, str],
+    review_vendors: tuple[Mock, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Both vendors see all five stale outputs removed and creation already proven."""
+    paths = {
+        Path(name) for name in (
+            "review.md", "review.md.log", "review.agy.md",
+            "review.agy.md.log", "review.agy.md.prompt",
+        )
+    }
+    debate_files.update(dict.fromkeys(paths, "Stale approval"))
+    opened = Mock(wraps=Path.open)
+    monkeypatch.setattr(Path, "open", lambda path, *args, **kwargs: opened(path, *args, **kwargs))
+
+    def check_preflight(*args: object) -> int:
+        assert paths.isdisjoint(debate_files)
+        assert {call.args[0] for call in opened.call_args_list} == paths
+        for call in opened.call_args_list:
+            assert call.args[1] == "w"
+            assert call.kwargs["encoding"] == "utf-8"
+        return 0
+
+    def agy_result(*args: object) -> tuple[int, str]:
+        return check_preflight(), ""
+
+    codex, agy = review_vendors
+    codex.side_effect = check_preflight
+    agy.side_effect = agy_result
+    assert codex_seat.run_seat(
+        "reviewer", Path("brief.md"), Path("review.md"), 7, False,
+        vendor="both", diff_base="master",
+    ) == 0
+    codex.assert_called_once()
+    agy.assert_called_once()

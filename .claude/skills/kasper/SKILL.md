@@ -13,7 +13,8 @@ that tells a session to plan and execute work itself — for you, "execute" mean
 There is no fleet to raise. The nine Claude disciplines are **subagents of this session**,
 spawned per task with the Agent tool; permission prompts from them surface here, in front of
 the human, and the human answers them directly. Verification is not among them: the tester,
-code-reviewer and arch-reviewer are **Codex seats** you run as one Bash call.
+code-reviewer and arch-reviewer are **Codex seats** you run as one Bash call; the reviewer
+(after a re-entry) and the arch-reviewer also run on Antigravity (`agy`, Gemini only) in that call.
 
 **Model.** Recommend once, at `/kasper` time, that the human run `/model opus` for this
 session — only their `/model` changes it. Each subagent's own tier you pick per spawn (step 2).
@@ -44,7 +45,10 @@ copy under development is the one exercised. Below, `<scripts>` stands for which
    run `python3 "$HOME/.claude/scripts/codex_seat.py" tester|reviewer|arch-reviewer --brief <brief>
    --out <report> [--stack <name>...]`, then read the report. **Pass `--stack` for every stack the
    task touches** (`python`, `typescript`, `terraform`, `devops`): it is what makes a seat judge
-   that stack's real smells. What to do with each result is **the verify loop**, below.
+   that stack's real smells. A dual review adds `--vendor both` and agy's input: a reviewer
+   `--diff-base <mainline>` (the tree must be committed), an arch-reviewer one `--attach <path>`
+   per document (the spec, the proposed ADR). What to do with each result is **the verify
+   loop**, below.
 3. **Plan with the triager; design only when the trigger fires.** For every non-trivial task,
    spawn `triager` first: it reads the code and writes `<scratch>/reports/<task>-plan.md`, a tree
    of nodes (owner, stack, files, `after:`, done-check, old-behaviour tests) and its call on
@@ -133,6 +137,28 @@ What to do with each seat exit code (retries never use a round and are capped at
 
 `arch-reviewer` has no verdict line: read its findings and put P1s to the architect as a resume.
 
+**Dual review (Codex + `agy`).** The reviewer at `Rounds: 0/3` and the tester stay Codex only.
+From `Rounds` ≥ 1 the reviewer runs after `git-workflow` checkpoints the tester's recorded green,
+as `--vendor both --diff-base <mainline>`; every arch-reviewer run is `--vendor both --attach
+<spec> [--attach <adr>]`, and a P1 in either report goes to the architect. The call writes
+`<out>` and agy's `<stem>.agy<suffix>` beside it, prints `SEAT-EXITS codex=<c> agy=<a>
+merged=<m>` and exits `<m>`: 1 if either is 1, 0 only if both are 0, else the first non-zero,
+Codex first. agy is pinned to Gemini by `--model` and self-reported in its stream, not proven;
+it may leave state under `~/.gemini` (`rules/boundaries.md`).
+
+| `SEAT-EXITS` | action |
+|---|---|
+| merged 0 | as above; for the arch-reviewer read both reports |
+| merged 1 | re-entry by class from both reports (agy's may be absent); round +1; nothing retried |
+| either 2 | fix the call, rerun once; a second 2 → blocked |
+| Codex 3 | as above |
+| agy 3 (not ready, a launch or own-file failure, or a non-Gemini model) | **blocked**, no retry |
+| a vendor's 4 or 5 | rerun that vendor alone (`--vendor codex` or `--vendor agy`, same `--out`, the remedy above) and merge its code with the other's, which stands; a second 4 or 5 from it → **blocked**. An agy 5 for a stdin over `AGY_MAX_PROMPT_BYTES` (never sent) is blocked at once |
+
+**agy failing alone never lands on Codex alone.** A blocked dual review (or arch-review) stops:
+by day ask the human, who may answer "land on Codex alone" — only that answer lands it;
+overnight park the item.
+
 ## Task start
 
 `/new-task` runs `new_task.py --branch`: it refuses unless you are on the mainline, the tree is
@@ -179,7 +205,8 @@ tasks/morning-<date>.md is written` is the zero-build version. When the hook say
 tasks/BACKLOG.md", take the first open item and run it as a task. Overnight rules:
 
 - **No AskUserQuestion.** A fork an agent reports, a landing, a cap exhaustion, exit 3, or a
-  second exit 2/4/5 **parks** the item.
+  second exit 2/4/5 **parks** the item; so does any blocked dual review (agy 3, agy's second
+  4/5, an oversized agy input). Codex 3 still ends the night.
 - **Landing stays human.** A finished item ends "ready to land" and is parked with its PR link.
 - A permission prompt or classifier block waits for a human, as by day.
 - **Parking leaves a clean tree.** Route to `git-workflow`: checkpoint the task branch as

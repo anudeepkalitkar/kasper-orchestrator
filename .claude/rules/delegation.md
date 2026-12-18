@@ -18,7 +18,9 @@ cannot spawn agents, message each other, or ask the human anything.
 - **tester**, **code-reviewer**, **arch-reviewer** — Codex seats, not subagents:
   `python3 "$HOME/.claude/scripts/codex_seat.py" tester|reviewer|arch-reviewer --brief <file> --out
   <file> [--stack <name>...]` (role prompts in `.claude/codex/`, one stack section per `--stack`).
-  The tester writes only tests; the reviewer and arch-reviewer edit nothing.
+  The tester writes only tests; the reviewer and arch-reviewer edit nothing. Every arch-review,
+  and every review after a developer re-entry, also runs on Antigravity (`--vendor both`, Gemini
+  only); the tester stays Codex only.
 - **debate (Claude + Codex + Antigravity)** — only for a contested question (the `/kasper` skill's step 3):
   `python3 "$HOME/.claude/scripts/debate.py" architect --brief <file> --out <file>`; its report
   feeds the architect.

@@ -97,7 +97,9 @@ developer ──▶ tester ──green──▶ reviewer ──approve──▶ 
    └────────────┴───────────────────┘   one re-entry = one round; cap in the task doc (default 3)
 ```
 
-Source: `docs/design/kasper-v2-verify-loop.mmd`.
+Source: `docs/design/kasper-v2-verify-loop.mmd`. Since 2026-12-18 the reviewer after a re-entry,
+and every arch-review, also run on Antigravity, with their own exit rules: see
+`docs/design/030-antigravity-review-seats.md` §Verify loop.
 
 **Round.** A round is one developer re-entry caused by `GATE: red` or `REVIEW: changes`. The task
 doc's `Rounds: n/3` counts them; the first pass is round 0. Cap exhausted → the task is recorded

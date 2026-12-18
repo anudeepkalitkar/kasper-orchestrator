@@ -1,6 +1,6 @@
 # KASPER — architecture
 
-- **Status:** current as of 2026-10-24 (task 024). A map, not a manual: every path below exists
+- **Status:** current as of 2026-12-18 (task 030). A map, not a manual: every path below exists
   in this checkout and carries its own detail in its docstring or header.
 - **Design specs:** `docs/design/kasper-v2.md` (the verify loop, overnight mode, the triager),
   `docs/design/debate-seats.md` (the debate). Decision records live in `docs/adr/`, which this
@@ -11,7 +11,8 @@
 KASPER is a Claude Code configuration — two skills, nine agent definitions, eight rules, seven
 commands, a permission ledger and twelve stdlib-only Python scripts — that turns one Claude Code
 session into a project's orchestrator. That session delegates work to **subagents** (the Agent
-tool) and verification to **seats** on a second vendor's CLI (OpenAI Codex), so the writer never
+tool) and verification to **seats** on a second vendor's CLI (OpenAI Codex; reviews also on Google's
+Antigravity, `agy`), so the writer never
 grades its own work. Chain law: human → KASPER → agents, one hop; agents cannot spawn agents,
 message each other, or ask the human — a fork stops the agent, KASPER asks and resumes it.
 
@@ -35,7 +36,7 @@ flowchart TB
     end
     home --> session
     skill -- "KASPER picks the tier from the allowed set,<br/>Agent tool spawns" --> agents["9 agents (.claude/agents/)<br/>4 developers · triager · architect · documentor · git-workflow · researcher"]
-    skill -- "one Bash call" --> seats["codex_seat.py → Codex CLI<br/>tester · reviewer · arch-reviewer<br/>prompts: .claude/codex/ + stacks/"]
+    skill -- "one Bash call" --> seats["codex_seat.py → Codex CLI (+ agy -p for reviewer · arch-reviewer)<br/>tester · reviewer · arch-reviewer<br/>prompts: .claude/codex/ + stacks/"]
     skill -- "contested question" --> debate["debate.py → claude -p + codex exec + agy -p<br/>prompts: .claude/debate/"]
     hooks -- "reads / writes" --> ledger["permissions-ledger.json (project copy, else home)<br/>+ permission-unknowns.log"]
     session -- "local-only state" --> state["tasks/ · claude-memory/ · claude-temp/<br/>docs/adr/ (public repo)"]
@@ -121,6 +122,19 @@ the report is empty. All seats: **2** bad arguments or not a repo · **3** Codex
 signed in or not on PATH) · **4** timeout. Codex's chatter goes to `<out>.log`; stdout carries only
 the final message and report path.
 
+**Antigravity as a second reviewer (design 030, ADR-0018).** `--vendor agy|both` runs the reviewer
+or arch-reviewer on `agy` too (never the tester); KASPER uses `both` for every arch-review and
+every review after a developer re-entry. `agy` cannot run commands, so its input is in its
+prompt: `--diff-base REF` hands a reviewer `REF...HEAD` from a clean tree, each `--attach PATH`
+hands an arch-reviewer one document inside the project, and a framed stdin over
+`AGY_MAX_PROMPT_BYTES` (131248 bytes, conservative against the probe that arrived whole) is never sent — exit 5. Its report lands beside
+Codex's (`review.md` → `review.agy.md`, transcript `review.agy.md.log`). A run counts only when
+its stream's `init.model` is a numbered Gemini id (else 3) and it shows no subagent and no tool
+outside `AGY_REVIEW_TOOLS` (else 5); `--model` is the only pin, so Gemini is pinned and
+self-reported, not proven. `both` runs the two at once, each with its own timeout, prints
+`SEAT-EXITS codex=<c> agy=<a> merged=<m>` and exits `<m>`: 1 if either is 1, 0 only if both are
+0, otherwise the first non-zero, Codex first. A call without `--vendor` is unchanged.
+
 ### Debate — `.claude/scripts/debate.py`
 
 For a contested design question KASPER runs `debate.py architect --brief <file> --out <file>`
@@ -133,7 +147,7 @@ role prompts live in `.claude/debate/`; seat outputs sit in `<out>.d/`. Exit cod
 answer. The script runs either role, `architect` or `researcher`; only the architect spawn is
 wired to it today — a policy in `docs/design/debate-seats.md`, not a guard in the code.
 Claude and Codex seats are read-only. The Antigravity seat proposes and critiques but never
-judges; it is read-only only by `agy`'s own deny settings — not sandboxed, the accepted risk
+judges, and a subagent step or a non-Gemini `init.model` voids it; it is read-only only by `agy`'s own deny settings — not sandboxed, the accepted risk
 in `.claude/rules/boundaries.md` — and its answer is the last `agent_response` message of
 its stream-json transcript (`docs/design/agy-vendor.md`).
 
@@ -176,8 +190,8 @@ free except credentials and dotfiles. Network reads are free; writes are deny-by
 three standing exceptions — feature-branch pushes, `gh` operations on the user's own PRs, and
 calls the project's own code makes. The ledger governs what Bash auto-runs; a guard (`ask_words`,
 `ask_patterns`) beats every allow and grant, and a prompt is never worked around. Two scoped
-exceptions: the Codex tester seat may write `/tmp`, and an Antigravity debate seat is not
-sandboxed (it may write under `~/.gemini` and add worktree entries to `.git`); `install.py`
+exceptions: the Codex tester seat may write `/tmp`, and an Antigravity debate, reviewer or
+arch-reviewer seat is not sandboxed (it may write under `~/.gemini` and add worktree entries to `.git`); `install.py`
 writes the shared rules outside `~/.claude`, only when the human runs it. The full rule is
 `.claude/rules/boundaries.md`.
 
@@ -192,7 +206,7 @@ writes the shared rules outside `~/.claude`, only when the human runs it. The fu
 | `claude-temp/sessions/<id>/` | scratch: briefs, seat reports, debate output; overnight's `overnight.count` and `overnight.ended` marker (fallback `claude-temp/overnight-<id>.ended`) | never |
 | `~/.claude/` | the installed copy, manifest, backups; the home ledger's grants and unknowns log; memory links | n/a |
 | `~/.codex/AGENTS.md`, `~/.gemini/config/plugins/kasper/` | the shared rules `install.py` renders from `.claude/AGENTS.md` | n/a |
-| `~/.gemini/` (the rest) | Antigravity's own state a debate seat may leave: conversation history, worktree copies of the repo | n/a |
+| `~/.gemini/` (the rest) | Antigravity's own state a debate or review seat may leave: conversation history, worktree copies of the repo | n/a |
 
 The SessionStart hook writes the "never" rows into `.git/info/exclude`; nothing sweeps
 `claude-temp/`. The gate is `ruff check . && mypy && pytest tests/unit` (bare `mypy`: `pyproject.toml`

@@ -34,6 +34,15 @@ worktree copies of the repository), add worktree entries and `subagent-*` branch
 project's `.git`, and use web search. Accepted for the debate proposer role only; any other
 Antigravity role needs a new decision.
 
+**Widened by the human (2026-12-18, ADR-0018):** the same unsandboxed `agy` may also run as the
+**reviewer and arch-reviewer seat** (`codex_seat.py --vendor agy|both`) — never the tester, and
+it still never judges a debate. The same `--settings` denies apply (not an OS sandbox); it may
+use read tools only (`AGY_REVIEW_TOOLS` in `codex_seat.py`), is pinned to Gemini by `--model`
+(self-reported in its stream, not proven), and gets no stdin over `AGY_MAX_PROMPT_BYTES`. A
+subagent step invalidates any `agy` run; web search stays allowed in a debate seat and
+invalidates a review seat after it has happened. Any further Antigravity role needs a new
+decision.
+
 **`install.py` writes outside `~/.claude` in two places**, only when the human runs it:
 `~/.codex/AGENTS.md` and the `~/.gemini/config/plugins/kasper/` plugin, both rendered from
 `.claude/AGENTS.md` — the tool-neutral digest of these rules, which changes with them.

@@ -1,8 +1,8 @@
 # Design 030: Antigravity as a second reviewer and arch-reviewer, Gemini only
 
-- **Status:** proposed, revision 3 (2026-12-18). This is the smaller scope the human chose on
+- **Status:** accepted with ADR-0018 (2026-12-18), revision 3. This is the smaller scope the human chose on
   2026-12-18, and it replaces the strict revision 2 in full.
-- **ADR:** [ADR-0018](../adr/0018-antigravity-review-seats.md) (proposed). It amends ADR-0017.
+- **ADR:** [ADR-0018](../adr/0018-antigravity-review-seats.md) (accepted 2026-12-18). It amends ADR-0017.
 
 ## What and why
 
@@ -92,7 +92,7 @@ The human's fixed decisions:
   l.86–90 and l.115. The reviewer from round 1 and the arch-reviewer also run on agy; agy is never
   the tester or a judge. Document `SEAT-EXITS`, the second report, and agy's `~/.gemini` state.
 - **`skills/kasper/SKILL.md` l.16, l.44 and l.123–134**: the forms and table in §Verify loop.
-  **`commands/overnight.md` l.45**: agy 3 parks the item (round-0 tasks never need agy); Codex 3
+  **`commands/overnight.md` l.45**: agy 3 parks the item (a task with no arch-review and no re-entry never runs agy); Codex 3
   still ends the night. **`docs/design/agy-vendor.md`**: one line pointing here for the subagent
   rule. **`.claude/AGENTS.md`**: no line names agy or the seats (checked with grep), so no change
   is expected; the documentor confirms.
@@ -119,7 +119,7 @@ agy cannot run git (`command(*)` is denied), so the input goes into its prompt.
    ("commit the task branch before a dual review"). This turns "KASPER checkpoints first" into a
    check, so untracked files need no handling of their own. Excluded scratch, `tasks/` and
    memory never show up; an ignored file is never committed, so it is not part of the change.
-2. `git diff --no-color --no-ext-diff --no-textconv --no-relative REF...HEAD`. A failure, a
+2. `git diff --no-color --no-ext-diff --no-textconv --no-relative --ignore-submodules=none REF...HEAD`. A failure, a
    timeout, an unknown `REF`, or an empty result exits 2.
 
 Every flag that a user's git config could otherwise change is pinned on the command line:
@@ -153,7 +153,7 @@ Read other repository files for context only. Your first-line contract above sti
 
 ```
 run_seat: project, paths, build_prompt                    → 2 on failure (as today)
-  agy requested: agy prompt + Vendor note + input         → 2 on failure, nothing launched
+  agy requested: framed stdin, deny rules, agy's files     → 2 on failure, no child of either vendor started
   --dry-run: print Codex argv, then agy argv; exit 0
   ThreadPoolExecutor(1).submit(run_agy)                   → (code, reason), prints nothing
   Codex requested: "== codex ==" (both only); run_codex() prints as today
@@ -167,11 +167,17 @@ single-vendor retry with the same `--out` touches only that vendor's files.
 
 `run_agy`, in order:
 
+Every exit 2 (deny rules, an unwritable agy report location, `--out .`, a bad `--attach`
+symlink loop) is decided in `run_seat`/`main` before any child process of either vendor starts;
+`run_agy` itself never returns 2.
+
+0. The size check (§Spike): a framed stdin over `AGY_MAX_PROMPT_BYTES` returns 5 before
+   anything else, so an oversized input gives 5 even when agy is missing.
 1. `which("agy")`, `debate.vendor_ready("agy", exe, taskkill)` (`agy usage`), and `taskkill`
    on Windows. Any of these missing → 3.
 2. `debate.load_deny_rules(Path.home(), project)`, then `debate.agy_argv(exe,
-   debate.Seat("agy", model, "R"), "architect", out_agy, deny)`. The role argument is unused. A
-   deny problem → 2, as in `debate.preflight`.
+   debate.Seat("agy", model, "R"), "architect", out_agy, deny)`. The role argument is unused.
+   The deny rules were loaded (a problem → 2) before any vendor started.
 3. `debate.run_call(argv, debate.agy_stdin(prompt), out_agy, log_agy, timeout, True, no_sections,
    taskkill, extract=debate.extract_agy_response, timeout_exit=debate.AGY_TIMEOUT_EXIT,
    cwd=project)`. `no_sections` is a local function that returns `None`.
@@ -185,10 +191,10 @@ There is no new code. Each vendor maps onto the existing table:
 |---|---|---|
 | 0 | approve / non-empty arch report | the same |
 | 1 | `REVIEW: changes` | `REVIEW: changes` |
-| 2 | bad call or input | bad call, the diff hand-off, deny rules (nothing launched) |
-| 3 | not on PATH, not signed in, not runnable | not on PATH, `agy usage` not ready, no `taskkill`, launch error, non-zero exit other than its own timeout 3, **`agy_model_problem`** |
+| 2 | bad call or input | bad call, the diff hand-off, deny rules, an unwritable agy report location, `--out .`, an `--attach` symlink loop — all before any child of either vendor starts |
+| 3 | not on PATH, not signed in, not runnable | not on PATH, `agy usage` not ready, no `taskkill`, launch error, an `OSError` on agy's own files after launch (blocked, no retry), non-zero exit other than its own timeout 3, **`agy_model_problem`** |
 | 4 | timeout | `run_call` `timeout` (our kill or agy's exit 3) |
-| 5 | no verdict / empty report | **`agy_step_problem(raw, AGY_REVIEW_TOOLS)`** (subagent, web search, unlisted tool), `run_call` `empty` (status, denied actions, empty message), no verdict, empty arch report |
+| 5 | no verdict / empty report | **`agy_step_problem(raw, AGY_REVIEW_TOOLS)`** (subagent, web search, unlisted tool), `run_call` `empty` (status, denied actions, empty message), no verdict, empty arch report, a framed stdin over `AGY_MAX_PROMPT_BYTES` (never sent) |
 
 The agy order is: `failed` → 3, `timeout` → 4, model problem → 3, step problem → 5, `empty` → 5,
 then the verdict as for Codex (`read_verdict` / `has_report`). A wrong model is 3 (stop) rather
@@ -211,7 +217,7 @@ result is the first non-zero code, Codex before agy. The arch-reviewer never yie
 | merged 1 | Re-entry by class using both reports (agy's may be absent). Round +1. Nothing is retried. |
 | either 2 | Fix the call and rerun once. A second 2 → blocked. |
 | Codex 3 | As today. |
-| agy 3 | **Blocked.** By day, stop and give the human the reason (not signed in, or a non-Gemini model). Overnight, park the item. |
+| agy 3 | **Blocked.** By day, stop and give the human the reason (not signed in, a launch or own-file failure, or a non-Gemini model). Overnight, park the item. |
 | a vendor's 4 or 5 | Retry that vendor alone (`--vendor codex` or `--vendor agy`, same `--out`, today's remedy for the code). The other vendor's code stands; merge it with the retry's code. A second 4 or 5 from the same vendor → **blocked**. An agy 5 for an oversized prompt (§Spike) is not retried; it is blocked at once. |
 
 Retries never use a round. There is at most one retry per vendor per review.
@@ -234,8 +240,8 @@ fails.
 - **Input size.** At about 0.5 MB, agy silently cut stdin to about 191 KB and still exited 0 with
   `SUCCESS`. A probe at 128 KB passed: the diff was 131072 bytes, the prompt 131248 bytes, and the
   sentinel was quoted. So `codex_seat.py` sets `AGY_MAX_PROMPT_BYTES = 131248`. `run_agy` measures
-  the agy prompt's UTF-8 bytes before launch, counting the diff and `--attach` content alike. A
-  prompt over the cap is never sent: it returns agy 5 "change exceeds the probed input size" and
+  the framed bytes written to agy's stdin (`debate.agy_stdin`, larger than the prompt it
+  escapes), counting the diff and `--attach` content alike. An input over the cap is never sent: it returns agy 5 "change exceeds the probed input size" and
   is blocked with no retry, and the human decides (for example, land on Codex alone).
 
 **Still to do (plan node C): the seat-run spike.** After a checkpoint, run
@@ -300,7 +306,7 @@ Gate: `ruff check . && mypy && pytest tests/unit`.
   and `agy_seat_text` directly, which do not run the model check. No test drives
   `RESPONSE_EXTRACTORS` with a hand-built stream. The `sys.modules["codex_seat"]` patches stay
   valid, because that module is `debate.codex_seat`.
-- New unit case: an agy prompt over `AGY_MAX_PROMPT_BYTES` gives agy 5 without a launch.
+- New unit case: a framed agy stdin over `AGY_MAX_PROMPT_BYTES` gives agy 5 without a launch.
 
 **integration/** (`tests/integration/scripts/test_seat_imports.py`, real subprocess; command
 `pytest tests/integration`):

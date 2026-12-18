@@ -92,7 +92,10 @@ gate, the reviewer seat judges the diff (`REVIEW: approve` or `REVIEW: changes`)
 ADR before any of it is built. The tester's report opens `GATE: green` or
 `GATE: red`; the script exits 0 green · 1 red · 2 bad arguments · 3 Codex not signed in (the
 human runs `codex login`) · 4 timeout · 5 no verdict. Owner ≠ verifier now also means
-vendor ≠ vendor. When KASPER judges a question contested (the trigger in the skill's step 3),
+vendor ≠ vendor. Every arch-review, and every review after a developer re-entry, also runs on
+Antigravity (`--vendor both`; Gemini only, pinned and self-reported; not sandboxed —
+[boundaries](rules/boundaries.md)), ending `SEAT-EXITS codex=<c> agy=<a> merged=<m>`; the
+tester stays Codex only. When KASPER judges a question contested (the trigger in the skill's step 3),
 `python3 "$HOME/.claude/scripts/debate.py" architect --brief <file> --out <file>`
 ([debate.py](scripts/debate.py), prompts in [debate/](debate/)) runs a Claude + Codex +
 Antigravity debate (`agy` proposes, never judges, and is not sandboxed —
@@ -140,7 +143,7 @@ the project's own `.claude/scripts/<name>.py` runs instead only in the source re
   that ran `/overnight on` working through the backlog; silent otherwise).
 - Command helpers: [git_checkpoint.py](scripts/git_checkpoint.py) (backs
   `/checkpoint`) · [new_task.py](scripts/new_task.py) (backs `/new-task`). Beside them,
-  [codex_seat.py](scripts/codex_seat.py) runs a Codex verification seat,
+  [codex_seat.py](scripts/codex_seat.py) runs a verification seat (Codex, `agy` or both),
   [debate.py](scripts/debate.py) runs a contested question's debate — KASPER calls both
   directly; neither is a hook.
 - Settings also carry the built-in deny backstop: `sudo`, `rm -rf`, force-push,

@@ -153,10 +153,10 @@ Read other repository files for context only. Your first-line contract above sti
 
 ```
 run_seat: project, paths, build_prompt                    → 2 on failure (as today)
-  agy requested: framed stdin, deny rules, agy's files     → 2 on failure, no child of either vendor started
+  agy requested: framed stdin, deny rules, output preflight → 2 on failure, no child of either vendor started
   --dry-run: print Codex argv, then agy argv; exit 0
   ThreadPoolExecutor(1).submit(run_agy)                   → (code, reason), prints nothing
-  Codex requested: "== codex ==" (both only); run_codex() prints as today
+  Codex requested: "== codex ==" (both only); run_codex() prints as today; in both, its 2 → 3
   agy result: "== agy ==" (both only); echo agy report; reason on stderr
   both: print "SEAT-EXITS codex=<c> agy=<a> merged=<m>"; exit m; else that vendor's code
 ```
@@ -167,9 +167,15 @@ single-vendor retry with the same `--out` touches only that vendor's files.
 
 `run_agy`, in order:
 
-Every exit 2 (deny rules, an unwritable agy report location, `--out .`, a bad `--attach`
-symlink loop) is decided in `run_seat`/`main` before any child process of either vendor starts;
-`run_agy` itself never returns 2.
+Every exit 2 (deny rules, `--out .`, a bad `--attach` symlink loop, an unusable output path) is
+decided in `run_seat`/`main` before any child process of either vendor starts; `run_agy` itself
+never returns 2. The output preflight (`output_paths`, `probe_outputs`) clears and proves
+creatable every file the run writes — agy's report, `.log` and `.prompt`, plus Codex's report
+and `.log` under `both` — so a directory or an unwritable location at any of them is 2 with
+nothing launched. Under `both`, a 2 Codex still returns after that can only be its own files
+failing mid-run, so it is reclassified as Codex 3 (blocked, no retry); a Codex-only call is
+unchanged. `debate.run_call` writes every seat's `.prompt` with `newline=""`, so the bytes on
+disk are exactly the bytes measured against the cap (no CRLF translation on Windows).
 
 0. The size check (§Spike): a framed stdin over `AGY_MAX_PROMPT_BYTES` returns 5 before
    anything else, so an oversized input gives 5 even when agy is missing.
@@ -191,7 +197,7 @@ There is no new code. Each vendor maps onto the existing table:
 |---|---|---|
 | 0 | approve / non-empty arch report | the same |
 | 1 | `REVIEW: changes` | `REVIEW: changes` |
-| 2 | bad call or input | bad call, the diff hand-off, deny rules, an unwritable agy report location, `--out .`, an `--attach` symlink loop — all before any child of either vendor starts |
+| 2 | bad call or input | bad call, the diff hand-off, deny rules, the output preflight (a directory or unwritable location at any of the run's files), `--out .`, an `--attach` symlink loop — all before any child of either vendor starts |
 | 3 | not on PATH, not signed in, not runnable | not on PATH, `agy usage` not ready, no `taskkill`, launch error, an `OSError` on agy's own files after launch (blocked, no retry), non-zero exit other than its own timeout 3, **`agy_model_problem`** |
 | 4 | timeout | `run_call` `timeout` (our kill or agy's exit 3) |
 | 5 | no verdict / empty report | **`agy_step_problem(raw, AGY_REVIEW_TOOLS)`** (subagent, web search, unlisted tool), `run_call` `empty` (status, denied actions, empty message), no verdict, empty arch report, a framed stdin over `AGY_MAX_PROMPT_BYTES` (never sent) |
@@ -216,7 +222,7 @@ result is the first non-zero code, Codex before agy. The arch-reviewer never yie
 | merged 0 | As today. For the arch-reviewer, read both reports. |
 | merged 1 | Re-entry by class using both reports (agy's may be absent). Round +1. Nothing is retried. |
 | either 2 | Fix the call and rerun once. A second 2 → blocked. |
-| Codex 3 | As today. |
+| Codex 3 | As today. Under `both` it also covers a Codex 2 after the preflight (its own files failing mid-run): blocked, no retry. |
 | agy 3 | **Blocked.** By day, stop and give the human the reason (not signed in, a launch or own-file failure, or a non-Gemini model). Overnight, park the item. |
 | a vendor's 4 or 5 | Retry that vendor alone (`--vendor codex` or `--vendor agy`, same `--out`, today's remedy for the code). The other vendor's code stands; merge it with the retry's code. A second 4 or 5 from the same vendor → **blocked**. An agy 5 for an oversized prompt (§Spike) is not retried; it is blocked at once. |
 
@@ -337,7 +343,9 @@ Gate: `ruff check . && mypy && pytest tests/unit`.
 - **Truncation above the cap is silent.** agy cut an oversized stdin to about 191 KB with exit 0
   and `SUCCESS`, and `run_call` (debate.py l.996) checks the response, not the input. The
   131248-byte cap is one passing probe, not a per-run check. Sizes between the cap and about
-  191 KB are untested and are never sent.
+  191 KB are untested and are never sent. First real occurrence, 2026-12-18: this task's own
+  diff framed to 143,982 stdin bytes, agy returned 5 without being sent, and the human chose to
+  land on the Codex review alone — the designed behaviour.
 - **Orphans.** A killed KASPER Bash call can leave a vendor running, and that vendor can rewrite
   its own report later. Isolating each attempt's output was dropped with the strict design.
 

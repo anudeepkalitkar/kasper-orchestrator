@@ -85,7 +85,7 @@ never 2 (2 would block the call).
 | PreToolUse · Bash | `.claude/scripts/bash_permission_gate.py` | decomposes the command and answers from the ledger: guard hit → `ask`; every part allowed → `allow`; unknown → no decision (the native prompt) plus a line in `permission-unknowns.log` beside the ledger in use. Never blocks |
 | PostToolUse · Bash | `.claude/scripts/permission_recorder.py` | an approved unknown becomes a `grants` entry in the ledger in use; never for guard hits, destructive/outward heads (`rm`, `curl`, `ssh`, …), or outside the modes where the human is prompted |
 | PostToolUse · Edit/Write | `.claude/scripts/autoformat.py` | `ruff` import sort + format on a Python file; exits 0 regardless |
-| Notification, Stop | `.claude/scripts/notify.py` | one native OS sound per event, `.claude/sounds/notify.wav` as fallback; exits 0 regardless |
+| Notification, Stop | `.claude/scripts/notify.py` | one native OS sound per event, `.claude/sounds/notify.wav` as fallback; on macOS also a best-effort popup (repo + event) via optional `terminal-notifier`, else `osascript`; exits 0 regardless |
 | Stop | `.claude/scripts/overnight.py` | when `tasks/BACKLOG.md` says `overnight: on` for this session and no ending marker exists, blocks the stop with the next item until the backlog is empty, `until` passes, or `MAX_CONTINUATIONS` (60) is reached; silent by day |
 
 **The ledger in use** is the project's `.claude/permissions-ledger.json` when one exists, else

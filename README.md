@@ -92,6 +92,11 @@ ready stops the debate with exit 3 and a dual review's `agy` half with exit 3. T
 `.claude/rules/boundaries.md`. On Windows, Git Bash must be installed: Claude Code runs
 the hook commands through it.
 
+The attention hook (`notify.py`) plays a native sound on every platform; on macOS it also posts a
+popup naming the repo and the event. `terminal-notifier` is optional (`brew install terminal-notifier`,
+then allow its notifications once in System Settings): with it a click brings the repo's window
+forward; without it the built-in `osascript` popup appears, with no click-through.
+
 On native Windows the seats need one more step: Codex runs them under a restricted sandbox
 policy, and it can only honour one when its config declares a native sandbox backend — a
 version upgrade alone does not supply it. With none declared, `codex doctor` reports the

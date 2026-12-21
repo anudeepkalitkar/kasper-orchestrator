@@ -139,7 +139,8 @@ the project's own `.claude/scripts/<name>.py` runs instead only in the source re
   [autoformat.py](scripts/autoformat.py) (ruff format).
 - Notification/Stop → [notify.py](scripts/notify.py) (a native system sound per
   event — macOS Glass/Funk, the Windows and freedesktop equivalents — with the bundled
-  `notify.wav` as the fallback). Stop → [overnight.py](scripts/overnight.py) (keeps a session
+  `notify.wav` as the fallback; on macOS also a popup naming the repo and event, via optional
+  `terminal-notifier` (click opens the repo's window) or the built-in `osascript` fallback). Stop → [overnight.py](scripts/overnight.py) (keeps a session
   that ran `/overnight on` working through the backlog; silent otherwise).
 - Command helpers: [git_checkpoint.py](scripts/git_checkpoint.py) (backs
   `/checkpoint`) · [new_task.py](scripts/new_task.py) (backs `/new-task`). Beside them,

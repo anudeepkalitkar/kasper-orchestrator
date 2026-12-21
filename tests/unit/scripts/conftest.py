@@ -88,7 +88,9 @@ def seat_files(
         Path("brief.md"): "Task brief\n",
     }
 
-    def read_text(path: Path, encoding: str | None = None) -> str:
+    def read_text(
+        path: Path, encoding: str | None = None, errors: str = "strict"
+    ) -> str:
         assert encoding == "utf-8"
         if path not in files:
             raise FileNotFoundError(str(path))

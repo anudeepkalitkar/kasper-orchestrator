@@ -34,7 +34,7 @@ def review_project(
         codex_seat.debate.codex_seat, "launch", Mock(side_effect=AssertionError("live vendor"))
     )
     monkeypatch.setattr(codex_seat, "run_codex", Mock(return_value=0))
-    monkeypatch.setattr(codex_seat, "run_agy", Mock(return_value=(0, "")))
+    monkeypatch.setattr(codex_seat, "run_agy", Mock(return_value=(0, "", None)))
     return project
 
 
@@ -103,7 +103,7 @@ def test_dual_output_and_vendor_independence(
 ) -> None:
     """Both vendors finish despite the other's failure; exits and report paths are explicit."""
     codex_seat.run_codex.return_value = codex
-    codex_seat.run_agy.return_value = (agy, "")
+    codex_seat.run_agy.return_value = (agy, "", None)
     assert (
         codex_seat.main(
             [
@@ -144,7 +144,7 @@ def test_stale_agy_report_cleared_before_run(
     """Even an early unavailable-vendor result cannot leave a stale approval behind."""
     out = review_project / "report.agy.md"
     out.write_text("REVIEW: approve", encoding="utf-8")
-    codex_seat.run_agy.return_value = (3, "unavailable")
+    codex_seat.run_agy.return_value = (3, "unavailable", None)
     assert (
         codex_seat.main(
             [
@@ -223,7 +223,7 @@ def test_real_run_call_with_fake_child(
         return process
 
     monkeypatch.setattr(codex_seat.debate.codex_seat, "launch", launch)
-    code, _ = codex_seat.run_agy(
+    code, _, _ = codex_seat.run_agy(
         "reviewer", tmp_path, out, "payload", ["Read"], "gemini-4-neon-high", 7
     )
     assert code == expected
@@ -234,7 +234,7 @@ def test_real_run_call_with_fake_child(
 @pytest.mark.parametrize(
     "failure,expected",
     [("stat", 3), ("read", 3), ("exit", 3), ("timeout", 4),
-     ("model", 3), ("step", 5), ("write", 3), ("no_verdict", 5)],
+     ("model", 3), ("step", 5), ("write", 3), ("no_verdict", 5), ("invalid_utf8", 5)],
 )
 @pytest.mark.parametrize("removal_denied", [False, True])
 def test_real_classification_discards_rejected_report(
@@ -273,6 +273,8 @@ def test_real_classification_discards_rejected_report(
         path: Path, data: str, encoding: str = "utf-8", errors: str = "strict",
         newline: str | None = None,
     ) -> int:
+        if launched and path == out and failure == "invalid_utf8":
+            return path.write_bytes(b"\xff")
         if launched and path == out and failure == "write":
             raise PermissionError("write denied")
         return write(path, data, encoding=encoding, errors=errors, newline=newline)
@@ -290,7 +292,7 @@ def test_real_classification_discards_rejected_report(
         patch.setattr(Path, "read_text", failing_read)
         patch.setattr(Path, "unlink", failing_unlink)
         patch.setattr(Path, "write_text", failing_write)
-        code, reason = codex_seat.run_agy(
+        code, reason, _ = codex_seat.run_agy(
             "reviewer", tmp_path, out, "payload", ["Read"], "gemini-4-neon-high", 7
         )
     assert code == (3 if removal_denied else expected)
@@ -304,7 +306,7 @@ def test_real_classification_discards_rejected_report(
 
 
 @pytest.mark.parametrize("vendor,expected", [("both", 3), ("codex", 5)])
-@pytest.mark.parametrize("operation", ["stat", "read"])
+@pytest.mark.parametrize("operation", ["stat", "read", "invalid_utf8"])
 def test_codex_unreadable_report_uses_real_vendor_classification(
     codex_seat: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str], vendor: str, expected: int, operation: str,
@@ -315,7 +317,7 @@ def test_codex_unreadable_report_uses_real_vendor_classification(
     monkeypatch.setattr(codex_seat, "build_prompt", Mock(return_value="Review"))
     monkeypatch.setattr(codex_seat, "change_under_review", Mock(return_value="Patch"))
     monkeypatch.setattr(codex_seat, "agy_deny_rules", Mock(return_value=["Read"]))
-    monkeypatch.setattr(codex_seat, "run_agy", Mock(return_value=(0, "")))
+    monkeypatch.setattr(codex_seat, "run_agy", Mock(return_value=(0, "", None)))
     monkeypatch.setattr(codex_seat.shutil, "which", lambda name: f"/fake/{name}")
     monkeypatch.setattr(codex_seat, "is_logged_in", Mock(return_value=True))
     read, read_bytes, stat = Path.read_text, Path.read_bytes, Path.stat
@@ -323,17 +325,17 @@ def test_codex_unreadable_report_uses_real_vendor_classification(
 
     def launch(*args: object, **kwargs: object) -> Mock:
         nonlocal launched
-        out.write_text("REVIEW: approve", encoding="utf-8")
+        out.write_bytes(b"\xff" if operation == "invalid_utf8" else b"REVIEW: approve")
         launched = True
         return Mock(wait=Mock(return_value=0))
 
     def denied_read(path: Path, encoding: str = "utf-8", errors: str = "strict") -> str:
-        if launched and path == out:
+        if launched and path == out and operation != "invalid_utf8":
             raise PermissionError("read denied")
         return read(path, encoding=encoding, errors=errors)
 
     def denied_bytes(path: Path) -> bytes:
-        if launched and path == out:
+        if launched and path == out and operation != "invalid_utf8":
             raise PermissionError("read denied")
         return read_bytes(path)
 
@@ -356,3 +358,21 @@ def test_codex_unreadable_report_uses_real_vendor_classification(
     if vendor == "both":
         assert "SEAT-EXITS codex=3 agy=0 merged=3" in output.out
         assert f"do not read {out}" in output.err
+
+
+@pytest.mark.parametrize("vendor", ["codex", "both"])
+def test_undecodable_brief_refused_before_vendors(
+    codex_seat: ModuleType, review_project: Path,
+    capsys: pytest.CaptureFixture[str], vendor: str,
+) -> None:
+    """Invalid UTF-8 in the brief is a bad argument, with no traceback or vendor launch."""
+    (review_project / "brief.md").write_bytes(b"\xff")
+    assert codex_seat.run_seat(
+        "reviewer", review_project / "brief.md", review_project / "report.md", 7, False,
+        vendor=vendor, diff_base="baseline" if vendor == "both" else None,
+    ) == 2
+    output = capsys.readouterr()
+    assert "cannot read the seat's prompt" in output.err
+    assert "Traceback" not in output.err
+    codex_seat.run_codex.assert_not_called()
+    codex_seat.run_agy.assert_not_called()

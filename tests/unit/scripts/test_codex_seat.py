@@ -615,7 +615,7 @@ def test_each_seat_consults_only_its_own_verdict_contract(
         1 if seat == "tester" else 5 if seat == "reviewer" else 0
     )
     if seat != "arch-reviewer":
-        verdict.assert_called_once_with(Path("report.md"), seat)
+        verdict.assert_called_once_with("GATE: red\nFindings", seat)
     else:
         verdict.assert_not_called()
 

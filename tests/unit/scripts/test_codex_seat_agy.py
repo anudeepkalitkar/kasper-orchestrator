@@ -108,6 +108,18 @@ def agy_call(
     """Fake readiness and execution; shared debate files keep all I/O in memory."""
     monkeypatch.setattr(codex_seat.debate, "vendor_ready", Mock(return_value=True))
     call = Mock(return_value=codex_seat.debate.CallResult("ok", ""))
+    def finish(*args: object, **kwargs: object) -> object:
+        extract, validate = kwargs["extract"], args[6]
+        assert callable(extract) and callable(validate)
+        report = debate_files.get(Path("out"))
+        extract(Path("out.log"), Path("out"))
+        if report is not None:
+            debate_files[Path("out")] = report
+        if call.return_value.outcome != "ok":
+            return call.return_value
+        return codex_seat.debate.classify_output(Path("out"), 100.0, validate)
+
+    call.side_effect = finish
     monkeypatch.setattr(codex_seat.debate, "run_call", call)
     debate_files[Path("out")] = "REVIEW: approve"
     debate_files[Path("out.log")] = agy_events("REVIEW: approve")
@@ -116,7 +128,7 @@ def agy_call(
 
 def run_agy(codex_seat: ModuleType, payload: str = "payload", seat: str = "reviewer") -> int:
     """Invoke the reviewed API with fake paths; return its vendor exit code."""
-    code, _ = codex_seat.run_agy(
+    code, _, _ = codex_seat.run_agy(
         seat, Path("/project"), Path("out"), payload, ["Read"], "gemini-4-neon-high", 7
     )
     return int(code)
@@ -172,6 +184,7 @@ def test_agy_exit_table(
     debate_files[Path("out.log")] = raw
     debate_files[Path("out")] = report
     assert run_agy(codex_seat, seat=seat) == expected
+    assert (Path("out") in debate_files) == (expected in (0, 1))
 
 
 @pytest.mark.parametrize("failure", ["launch", "write", "read_transcript"])
@@ -403,7 +416,7 @@ def review_vendors(
     monkeypatch.setattr(codex_seat, "build_prompt", Mock(return_value="Review contract"))
     monkeypatch.setattr(codex_seat, "change_under_review", Mock(return_value="Patch"))
     monkeypatch.setattr(codex_seat, "agy_deny_rules", Mock(return_value=["Read"]))
-    codex, agy = Mock(return_value=0), Mock(return_value=(0, ""))
+    codex, agy = Mock(return_value=0), Mock(return_value=(0, "", None))
     monkeypatch.setattr(codex_seat, "run_codex", codex)
     monkeypatch.setattr(codex_seat, "run_agy", agy)
     return codex, agy
@@ -524,7 +537,7 @@ def test_all_outputs_cleared_and_probed_before_submission(
     opened = Mock(wraps=Path.open)
     monkeypatch.setattr(Path, "open", lambda path, *args, **kwargs: opened(path, *args, **kwargs))
 
-    def check_preflight(*args: object) -> int:
+    def check_preflight(*args: object, **kwargs: object) -> int:
         assert paths.isdisjoint(debate_files)
         assert {call.args[0] for call in opened.call_args_list} == paths
         for call in opened.call_args_list:
@@ -532,8 +545,8 @@ def test_all_outputs_cleared_and_probed_before_submission(
             assert call.kwargs["encoding"] == "utf-8"
         return 0
 
-    def agy_result(*args: object) -> tuple[int, str]:
-        return check_preflight(), ""
+    def agy_result(*args: object) -> tuple[int, str, None]:
+        return check_preflight(), "", None
 
     codex, agy = review_vendors
     codex.side_effect = check_preflight
@@ -547,38 +560,97 @@ def test_all_outputs_cleared_and_probed_before_submission(
 
 
 @pytest.mark.parametrize("code,report", [(0, "REVIEW: approve"), (1, "REVIEW: changes")])
-def test_echo_read_failure_warns_without_changing_verdict(
+def test_echo_uses_carried_report_without_reading_again(
     codex_seat: ModuleType, debate_files: dict[Path, str],
     review_vendors: tuple[Mock, Mock], monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str], code: int, report: str,
 ) -> None:
-    """Display-only failure after real verdict classification keeps that verdict and warns."""
-    read = Path.read_text
-    classified = False
-    out = Path("review.agy.md")
-
-    def agy(*args: object) -> tuple[int, str]:
-        nonlocal classified
-        debate_files[out] = report
-        log = Path(f"{out}.log")
-        debate_files[log] = agy_events(report)
-        result = codex_seat.debate.classify_output(out, 100.0, Mock(return_value=None))
-        vendor_code, reason = codex_seat.agy_exit("reviewer", result, out, log)
-        classified = True
-        return int(vendor_code), str(reason)
-
-    def unreadable(path: Path, encoding: str = "utf-8", errors: str = "strict") -> str:
-        if classified and path == out:
-            raise PermissionError("display denied")
-        return read(path, encoding=encoding, errors=errors)
-
-    review_vendors[1].side_effect = agy
-    monkeypatch.setattr(Path, "read_text", unreadable)
+    """A classified verdict is echoed from its content even when files become unreadable."""
+    review_vendors[1].return_value = (code, "", report)
+    read = Mock(side_effect=PermissionError("display denied"))
+    monkeypatch.setattr(Path, "read_text", read)
     assert codex_seat.run_seat(
         "reviewer", Path("brief.md"), Path("review.md"), 7, False,
         vendor="agy", diff_base="master",
     ) == code
-    assert capsys.readouterr().err.splitlines() == [
-        f"warning: agy's report could not be echoed — read {out}"
-    ]
-    assert codex_seat.echo_report(out, 10, note_overflow=True) is False
+    output = capsys.readouterr()
+    assert report in output.out.splitlines()
+    assert output.err == ""
+    read.assert_not_called()
+
+
+@pytest.fixture
+def executing_review(
+    codex_seat: ModuleType, debate_files: dict[Path, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Run both vendor pipelines with in-memory files, frozen time, and fake children."""
+    monkeypatch.setattr(codex_seat, "find_project_root", Mock(return_value=Path("/project")))
+    monkeypatch.setattr(codex_seat, "build_prompt", Mock(return_value="Review contract"))
+    monkeypatch.setattr(codex_seat, "change_under_review", Mock(return_value="Patch"))
+    monkeypatch.setattr(codex_seat, "agy_deny_rules", Mock(return_value=["Read"]))
+    monkeypatch.setattr(codex_seat, "is_logged_in", Mock(return_value=True))
+    monkeypatch.setattr(codex_seat.debate, "vendor_ready", Mock(return_value=True))
+
+    def launch(argv: list[str], **kwargs: object) -> Mock:
+        if Path(argv[0]).name == "codex":
+            debate_files[Path("review.md")] = "REVIEW: approve"
+        else:
+            debate_files[Path("review.agy.md.log")] = agy_events("REVIEW: approve")
+        return Mock(wait=Mock(return_value=0))
+
+    monkeypatch.setattr(codex_seat, "launch", launch)
+    monkeypatch.setattr(codex_seat.debate.codex_seat, "launch", launch)
+
+
+@pytest.mark.parametrize(
+    "target,failure,vendor,codex,agy,expected",
+    [
+        ("review.md", "once", "both", 3, 0, 3),
+        ("review.agy.md.log", "once", "both", 0, 3, 3),
+        ("review.agy.md", "once", "both", 0, 3, 3),
+        ("review.md", "once", "codex", 5, 0, 5),
+        ("review.md", "decode", "codex", 5, 0, 5),
+        ("review.md", "decode", "both", 3, 0, 3),
+        ("review.agy.md", "decode", "both", 0, 5, 5),
+        ("review.md", "none", "both", 0, 0, 0),
+    ],
+)
+def test_single_read_preserves_original_failure(
+    codex_seat: ModuleType, debate_files: dict[Path, str], executing_review: None,
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    target: str, failure: str, vendor: str, codex: int, agy: int, expected: int,
+) -> None:
+    """A transient first-read failure cannot become approval or a retryable dual result."""
+    reads: dict[Path, int] = {}
+    read = Path.read_text
+
+    def fail_once(path: Path, encoding: str = "utf-8", errors: str = "strict") -> str:
+        reads[path] = reads.get(path, 0) + 1
+        if path == Path(target) and reads[path] == 1:
+            if failure == "once":
+                raise PermissionError("first read denied")
+            if failure == "decode":
+                return b"\xff".decode(encoding, errors)
+        return read(path, encoding=encoding, errors=errors)
+
+    monkeypatch.setattr(Path, "read_text", fail_once)
+    assert codex_seat.run_seat(
+        "reviewer", Path("brief.md"), Path("review.md"), 7, False,
+        vendor=vendor, diff_base="master" if vendor == "both" else None,
+    ) == expected
+    assert reads[Path(target)] == 1
+    assert all(count == 1 for count in reads.values())
+    output = capsys.readouterr()
+    if failure == "once":
+        assert "first read denied" in output.err
+    if vendor == "both":
+        assert output.out.splitlines()[-1] == (
+            f"SEAT-EXITS codex={codex} agy={agy} merged={expected}"
+        )
+        assert (Path("review.agy.md") in debate_files) == (agy == 0)
+        assert reads[Path("review.md")] == 1
+        assert reads[Path("review.agy.md.log")] == 1
+        assert reads.get(Path("review.agy.md"), 0) == (
+            0 if target == "review.agy.md.log" else 1
+        )
+    assert "Traceback" not in output.err

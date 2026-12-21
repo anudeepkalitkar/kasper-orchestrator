@@ -59,7 +59,7 @@ Exit codes (per vendor; agy's meaning follows the Codex one where it differs):
        fit the seat, a failed diff or attachment hand-off, unusable deny rules
     3  Codex is unusable — not signed in, or not on PATH · agy: not on PATH, ``agy usage``
        not ready, a launch error or failed run, or a stream whose model is not Gemini ·
-       with agy: a report or transcript of either vendor that exists but cannot be read
+       with agy: Codex's report or agy's transcript, when it exists but cannot be read
     4  the run exceeded --timeout and was killed · agy: also its own deadline
     5  tester/reviewer: Codex finished but wrote no parseable verdict line (an empty
        report included) · arch-reviewer: Codex finished but its report is empty or absent ·
@@ -917,16 +917,18 @@ def agy_verdict(
 ) -> tuple[int, str]:
     """Classify a finished agy call, in a fixed order, from values alone — it opens no file.
 
-    ``failed`` → 3 (a launch error, a non-zero exit, or a report that exists but cannot be
-    read), ``timeout`` → 4, an unread transcript → 3, a model problem → 3 (configuration, so
-    stop rather than retry), a step problem → 5, ``empty`` → 5, then the verdict as for Codex.
-    Any I/O error on agy's own files is 3: a retry cannot fix it, and it is never "no verdict".
+    ``failed`` → 3 (a launch error or a non-zero exit), ``timeout`` → 4, an unread
+    transcript → 3, a model problem → 3 (configuration, so stop rather than retry), a step
+    problem → 5, ``empty`` → 5, then the verdict as for Codex. An I/O error on agy's
+    transcript is 3: a retry cannot fix it, and it is never "no verdict". agy's report is
+    never read from disk — it is the text extracted from the transcript.
 
     Args:
         seat: ``reviewer`` or ``arch-reviewer``.
         result: What ``debate.run_call`` classified.
         stream: The transcript's one read; None when the call never got as far as reading it.
-        report: agy's report as its one read returned it; None when it was not read.
+        report: agy's report — the text ``debate.run_call`` extracted (``result.text``);
+            None when there is none.
         log: agy's transcript, named in the reason only.
 
     Returns:
@@ -973,9 +975,9 @@ def run_agy(
     """Run the agy half of a review seat; print nothing, so it can run beside Codex.
 
     Every bad-call refusal (exit 2) is the caller's, made before any vendor starts; from here
-    on a failure is agy's own: 3, 4 or 5. The transcript and the report are each read once
-    (:func:`read_once`, and ``debate.run_call``'s own read of the report); the verdict and the
-    caller's echo work from those values.
+    on a failure is agy's own: 3, 4 or 5. The transcript is read once (:func:`read_once`) and
+    the report is the text extracted from it, written to ``out`` and never read back; the
+    verdict and the caller's echo work from those values.
 
     Args:
         seat: ``reviewer`` or ``arch-reviewer``.
@@ -1019,26 +1021,19 @@ def run_agy(
     except OSError as exc:
         return EXIT_CODEX_UNUSABLE, f"agy is not runnable: {exc}", None
 
-    # Each file's one read lands here, from inside ``debate.run_call``: the transcript's in
-    # ``extract`` and the report's (``run_call`` reads it to classify it) in ``keep_report``.
+    # The transcript's one read lands here, from inside ``debate.run_call``; the report is
+    # never read at all — ``run_call`` writes it from the extracted text and returns that text.
     streams: list[FileRead] = []
-    reports: list[str] = []
 
-    def extract(log: Path, out: Path) -> str | None:
+    def extract(log: Path) -> tuple[str, None] | tuple[None, str]:
         stream = read_once(log, errors="surrogateescape")
         streams.append(stream)
         if stream.text is None:
-            return f"transcript unreadable: {stream.error}"
-        text, problem = debate.agy_seat_text(stream.text)
-        if text is None:
-            return problem
-        # agy_seat_text guarantees ``text`` encodes as UTF-8; an OSError here is run_call's.
-        out.write_text(text, encoding="utf-8")
-        return None
+            return None, f"transcript unreadable: {stream.error}"
+        return debate.agy_seat_text(stream.text)
 
-    def keep_report(text: str) -> str | None:
-        reports.append(text)
-        return None  # a review has no debate sections; its first line is judged afterwards
+    def no_sections(text: str) -> None:
+        """A review has no debate sections; its first line is judged afterwards."""
 
     log = Path(f"{out}{RUN_LOG_SUFFIX}")
     try:
@@ -1049,7 +1044,7 @@ def run_agy(
             log,
             timeout,
             True,
-            keep_report,
+            no_sections,
             taskkill,
             extract=extract,
             timeout_exit=debate.AGY_TIMEOUT_EXIT,
@@ -1063,10 +1058,9 @@ def run_agy(
         )
         return code, reason, None
     stream = streams[0] if streams else None
-    report = reports[0] if reports else None
-    code, reason = discard_report(out, *agy_verdict(seat, result, stream, report, log))
+    code, reason = discard_report(out, *agy_verdict(seat, result, stream, result.text, log))
     # Only a verdict keeps its report, on disk and here alike.
-    return code, reason, report if code in (0, EXIT_FAIL_VERDICT) else None
+    return code, reason, result.text if code in (0, EXIT_FAIL_VERDICT) else None
 
 
 def run_seat(

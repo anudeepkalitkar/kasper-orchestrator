@@ -43,16 +43,16 @@ The human's fixed decisions:
 - **New `agy_step_problem(raw, tools: frozenset[str] | None) -> str | None`.** Rejects a step
   whose `step_type` or `tool_name` contains `subagent`, or that carries `subagent_info`. When
   `tools` is given, it also rejects a `tool` step whose `tool_name` is not in `tools`.
-- **New `extract_gemini_response(log, out)`.** Returns the model problem or
-  `agy_step_problem(raw, None)` when either is set. Otherwise it returns
-  `extract_agy_response(log, out)`. `RESPONSE_EXTRACTORS` (l.833) points `agy` at it. A rejected
+- **New `extract_gemini_response(log)`.** Reads the transcript once and returns `(None, problem)` for
+  the model problem or `agy_step_problem(raw, None)`; otherwise `(text, None)` from `agy_seat_text`
+  (task 031: no `extract_agy_response`, no `out` argument). `RESPONSE_EXTRACTORS` (l.833) points `agy` at it. A rejected
   debate seat becomes `empty`, which the quorum rule already handles; there is no new debate
   exit code.
 - **`run_call` (l.922).** Gains a keyword `cwd: Path | None = None`, forwarded to
   `codex_seat.launch`.
 - **Docstring and comment** (l.29, l.43, l.139). "subagents stay available" becomes "a subagent
   step invalidates the seat", and "`gemini-*`" becomes "a numbered `gemini-<digit>` id".
-- **Unchanged:** `extract_agy_response`, `agy_seat_text`, `agy_events`, `agy_response_step`,
+- **Unchanged:** `agy_seat_text`, `agy_events`, `agy_response_step`,
   `agy_result`, `agy_stdin`.
 
 **`.claude/scripts/codex_seat.py`** (no new module, no new class)
@@ -191,7 +191,7 @@ disk are exactly the bytes measured against the cap (no CRLF translation on Wind
    debate.Seat("agy", model, "R"), "architect", out_agy, deny)`. The role argument is unused.
    The deny rules were loaded (a problem → 2) before any vendor started.
 3. `debate.run_call(argv, debate.agy_stdin(prompt), out_agy, log_agy, timeout, True, no_sections,
-   taskkill, extract=debate.extract_agy_response, timeout_exit=debate.AGY_TIMEOUT_EXIT,
+   taskkill, extract=<agy extractor>, timeout_exit=debate.AGY_TIMEOUT_EXIT,
    cwd=project)`. `no_sections` is a local function that returns `None`.
 4. Classify the run (next section).
 
@@ -209,7 +209,7 @@ There is no new code. Each vendor maps onto the existing table:
 | 5 | no verdict / empty report | **`agy_step_problem(raw, AGY_REVIEW_TOOLS)`** (subagent, web search, unlisted tool), `run_call` `empty` (status, denied actions, empty message), no verdict, empty arch report, a framed stdin over `AGY_MAX_PROMPT_BYTES` (never sent) |
 
 The agy order is: `failed` → 3, `timeout` → 4, model problem → 3, step problem → 5, `empty` → 5,
-then the verdict, taken from the one read of agy's report (unreadable → 3, not UTF-8 → 5). Every agy
+then the verdict, taken from the extracted text (codex_seat does not read agy's report back from disk). Every agy
 exit other than 0 or 1 removes agy's report (`discard_report`), so none survives one; the
 transcript stays. A wrong model is 3 (stop) rather
 than 5 (retry), because it points to configuration, not to one bad run.
@@ -316,7 +316,7 @@ Gate: `ruff check . && mypy && pytest tests/unit`.
   before extraction, so the expected `propose empty (no result event)` becomes
   `propose empty (no init model)`. Its stale-output assertions (l.96 and l.101–106) stay.
 - Swept for other streams that lack an `init`: `debate_child.py` builds every other agy stream
-  through the helper, which gains the `init`. The unit stream tests call `extract_agy_response`
+  through the helper, which gains the `init`. The unit stream tests call `extract_gemini_response`
   and `agy_seat_text` directly, which do not run the model check. No test drives
   `RESPONSE_EXTRACTORS` with a hand-built stream. The `sys.modules["codex_seat"]` patches stay
   valid, because that module is `debate.codex_seat`.

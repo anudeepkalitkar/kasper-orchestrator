@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Attention hook for Claude Code: play the host OS's own sound when Claude wants the user.
+"""Attention hook for Claude Code: a native sound, plus a macOS popup, when Claude wants you.
 
-Reads a Claude Code hook event as JSON on stdin and plays a sound. Wired to two hook
-events in ``.claude/settings.json``, and each one gets its *own* native sound so the two
-are told apart by ear:
+Reads a Claude Code hook event as JSON on stdin, plays a sound and, on macOS, posts a popup.
+Wired to two hook events in ``.claude/settings.json``, and each one gets its *own* native
+sound so the two are told apart by ear:
 
 - ``Notification`` — Claude is waiting on the user (a permission prompt, or the prompt
   has gone idle). This is the "user action needed" signal: macOS *Glass*, Windows
@@ -17,9 +17,16 @@ the host has no such file (a stripped Linux image, a future macOS that drops a n
 its player cannot decode it, the bundled ``sounds/notify.wav`` plays instead, so every
 platform still makes a noise.
 
-A sound needs no notification-centre permission, no registered application id, and no
-per-OS banner machinery — which is what this hook used to be, and what made it the most
-likely thing to fail silently on a fresh machine.
+The sound is the guaranteed signal: it needs no notification-centre permission and no
+registered application id, so it works on a fresh machine. On macOS only, a desktop popup
+is layered on top, best-effort, naming the repo (the project root's folder) and the event,
+with Claude's own payload ``message`` as its body when there is one. It goes through
+``terminal-notifier`` when that is on PATH — whose click brings the repo's VS Code window
+forward (via the ``code`` CLI) or activates the host app by bundle id. When
+terminal-notifier is missing or fails (non-zero exit, timeout), the built-in ``osascript``
+banner is posted instead, which has no click-through. A popup that still cannot be shown
+is silently skipped; the sound still plays.
+Windows and Linux get the sound only.
 
 Playback is stdlib-first per platform: ``winsound`` on Windows (WAV only — both Windows
 picks and the bundled fallback are WAV), ``afplay`` on macOS (part of the OS, and happy
@@ -33,15 +40,22 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
+import re
+import shlex
 import shutil
 import subprocess
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Final
 
 if sys.platform == "win32":  # stdlib, but Windows-only — no import to make elsewhere
     import winsound
+
+# A hook runs via ``runpy``, which does not put its own directory on the path.
+sys.path.insert(0, str(Path(__file__).parent))
+from project_dirs import project_root  # noqa: E402
 
 #: The two hook events this script is wired to. Anything else — including a payload with
 #: no event at all — is treated as ``Notification``, the "you are needed" signal.
@@ -77,6 +91,44 @@ _PLAYERS: Final[dict[str, tuple[str, ...]]] = {
     "darwin": ("afplay",),
     "linux": ("paplay", "aplay"),
 }
+
+#: Popup wording per event. The subtitle names the event; the body is the fallback when
+#: the payload carries no ``message`` of its own.
+_POPUP_SUBTITLES: Final[dict[str, str]] = {
+    NOTIFICATION_EVENT: "Needs your attention",
+    STOP_EVENT: "Finished",
+}
+_POPUP_BODIES: Final[dict[str, str]] = {
+    NOTIFICATION_EVENT: "Claude is waiting for you.",
+    STOP_EVENT: "Claude finished responding; it is your turn.",
+}
+#: Fixed leading text, so a title never starts with a character terminal-notifier would
+#: parse as a plist value (``[``, ``(``, ``{``, ``"``) whatever the repo is called.
+_POPUP_TITLE_PREFIX: Final[str] = "Claude Code — "
+
+#: Upper bound on one popup call. The hook runs before Stop's other hooks, so a hung
+#: sender must not stall the session; a popup killed by this is simply not shown.
+POPUP_TIMEOUT_S: Final[float] = 2.0
+
+#: The built-in fallback, and its script: text arrives as argv data and is never spliced
+#: into AppleScript source, so a quote in a repo name can neither break nor inject.
+_OSASCRIPT: Final[str] = "/usr/bin/osascript"
+_OSASCRIPT_SOURCE: Final[tuple[str, ...]] = (
+    "on run argv",
+    "display notification (item 1 of argv) with title (item 2 of argv) subtitle (item 3 of argv)",
+    "end run",
+)
+
+#: Stable VS Code's bundle id. Cursor and VS Code Insiders also set ``TERM_PROGRAM=vscode``
+#: but report another id; they get ``-activate`` rather than being sent into stable ``code``.
+_VSCODE_BUNDLE_ID: Final[str] = "com.microsoft.VSCode"
+
+#: The only shape of ``__CFBundleIdentifier`` passed on to ``-activate``: reverse-DNS
+#: characters, leading with a letter or digit, at most 255 long. The value comes from the
+#: environment, so validation (not escaping) keeps it from being read as a flag (``-help``
+#: exits 0 without posting, which would also skip the fallback) or parsed as a plist
+#: (``[``, ``(``, ``{``, ``"``). Anything else counts as no bundle id.
+_BUNDLE_ID_PATTERN: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,254}")
 
 
 def select_sound(platform: str, event: str, exists: Callable[[Path], bool]) -> Path:
@@ -163,8 +215,139 @@ def play(path: Path) -> None:
         _play_with(player, SOUND_FILE)
 
 
+def _click_args(
+    root: Path, env: Mapping[str, str], which: Callable[[str], str | None]
+) -> list[str]:
+    """Choose what clicking a terminal-notifier popup does.
+
+    Args:
+        root: The project root whose window the click should bring forward.
+        env: The hook's environment (``TERM_PROGRAM``, ``__CFBundleIdentifier``).
+        which: PATH lookup, normally ``shutil.which``.
+
+    Returns:
+        ``-execute`` running ``code <root>`` when the host is stable VS Code, ``root`` is
+        absolute and ``code`` resolves; else ``-activate <bundle id>`` when the host reports
+        a well-formed one (``_BUNDLE_ID_PATTERN``); else nothing.
+    """
+    raw_bundle = env.get("__CFBundleIdentifier")
+    # Compared raw: a present but malformed id is some other host, never stable VS Code.
+    # Only an absolute root reaches ``code``: it starts with ``/``, so ``code`` cannot read
+    # it as an option, and it names the same folder from the click shell's own cwd.
+    stable_vscode = raw_bundle in (None, _VSCODE_BUNDLE_ID) and root.is_absolute()
+    if env.get("TERM_PROGRAM") == "vscode" and stable_vscode:
+        code = which("code")
+        if code is not None:
+            # -execute is a shell string run by /bin/sh: every piece is shlex-quoted, and
+            # ``code`` is absolute because the click's shell has a minimal PATH. The
+            # ``exec`` lead keeps the value from starting with a plist-special quote.
+            command = f"exec {shlex.quote(os.path.abspath(code))} {shlex.quote(str(root))}"
+            return ["-execute", command]
+    if raw_bundle is not None and _BUNDLE_ID_PATTERN.fullmatch(raw_bundle):
+        return ["-activate", raw_bundle]
+    return []
+
+
+def popup_commands(
+    event: str,
+    message: object,
+    root: Path,
+    env: Mapping[str, str],
+    which: Callable[[str], str | None],
+) -> list[tuple[list[str], str | None]]:
+    """Build the macOS popup attempts for one hook event — pure, so the argv is testable.
+
+    Args:
+        event: The payload's ``hook_event_name``; anything but ``Stop`` is ``Notification``.
+        message: The payload's ``message``; a non-blank string becomes the body, anything
+            else falls back to fixed text.
+        root: The project root; its folder name is the repo shown in the title.
+        env: The hook's environment, deciding the click target.
+        which: PATH lookup, normally ``shutil.which``.
+
+    Returns:
+        The attempts in order, each an argv and the text to feed on stdin (``None`` for
+        none): terminal-notifier first when it is on PATH, then always the osascript
+        banner, which covers a terminal-notifier that is missing or fails. With
+        terminal-notifier the body goes on stdin, so no leading character of Claude's text
+        can be mistaken for a flag or a plist value; osascript gets it as argv data.
+    """
+    kind = STOP_EVENT if event == STOP_EVENT else NOTIFICATION_EVENT
+    # ``/`` has no folder name; show the path itself rather than an empty repo name.
+    title = f"{_POPUP_TITLE_PREFIX}{root.name or root}"
+    subtitle = _POPUP_SUBTITLES[kind]
+    body = message.strip() if isinstance(message, str) and message.strip() else _POPUP_BODIES[kind]
+    script = [arg for line in _OSASCRIPT_SOURCE for arg in ("-e", line)]
+    attempts: list[tuple[list[str], str | None]] = [
+        ([_OSASCRIPT, *script, "--", body, title, subtitle], None)
+    ]
+    notifier = which("terminal-notifier")
+    if notifier is not None:
+        # One group per repo+event: a new popup replaces the last instead of piling up.
+        group = f"claude-code:{kind}:{root}"
+        argv = [notifier, "-title", title, "-subtitle", subtitle, "-group", group]
+        attempts.insert(0, ([*argv, *_click_args(root, env, which)], body))
+    return attempts
+
+
+def _post(argv: list[str], stdin_text: str | None) -> bool:
+    """Run one popup command, best-effort and bounded by ``POPUP_TIMEOUT_S``.
+
+    Args:
+        argv: The command, as built by ``popup_commands`` — never run through a shell.
+        stdin_text: Text to pipe in, or ``None`` to give the command an empty stdin.
+
+    Returns:
+        True when the command exited 0. A missing tool, a timeout or a non-zero exit is
+        False, never an error.
+    """
+    try:
+        # ``stdin`` and ``input`` are exclusive: DEVNULL only when there is nothing to pipe.
+        done = subprocess.run(
+            argv,
+            check=False,
+            input=stdin_text,
+            stdin=subprocess.DEVNULL if stdin_text is None else None,
+            text=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=POPUP_TIMEOUT_S,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    except ValueError:
+        # An argv value with a NUL byte (Claude's ``message`` in the osascript argv, say)
+        # is rejected by ``subprocess`` before anything runs: a failed attempt, not a crash.
+        return False
+    return done.returncode == 0
+
+
+def popup(event: str, message: object, cwd: object) -> None:
+    """Post the macOS popup for one hook event, best-effort.
+
+    Tries each attempt from ``popup_commands`` in order and stops at the first that
+    succeeds, so a missing or failed terminal-notifier falls back to osascript. Each
+    attempt has its own ``POPUP_TIMEOUT_S``, so the total stays bounded.
+
+    Args:
+        event: The payload's ``hook_event_name``.
+        message: The payload's ``message``, shown as the body when it is text.
+        cwd: The payload's ``cwd``, used to find the project root when
+            ``$CLAUDE_PROJECT_DIR`` is unset.
+
+    Returns:
+        None. Failure to show a popup is silent by design.
+    """
+    # Absolute once, here: ``$CLAUDE_PROJECT_DIR`` or a non-git ``cwd`` may be relative,
+    # and the title's folder name and the click's target must name the same directory.
+    root = project_root(cwd).absolute()  # cwd-joined only; touches no file
+    for argv, stdin_text in popup_commands(event, message, root, os.environ, shutil.which):
+        if _post(argv, stdin_text):
+            return
+
+
 def main() -> int:
-    """Entry point: read the hook payload and play the sound its event calls for.
+    """Entry point: read the hook payload, post the macOS popup, and play the event's sound.
 
     A payload that is not a hook invocation at all — garbled, empty, or a stdin that
     cannot be read — stays silent; one without a usable ``hook_event_name`` falls back to
@@ -179,8 +362,14 @@ def main() -> int:
         # No/garbled payload, or a broken stdin — stay silent rather than break the hook.
         return 0
 
-    name = data.get("hook_event_name") if isinstance(data, dict) else None
+    payload = data if isinstance(data, dict) else {}
+    name = payload.get("hook_event_name")
     event = name if isinstance(name, str) else NOTIFICATION_EVENT
+    if sys.platform == "darwin":
+        # Before the sound: afplay is synchronous (about a second), the popup is bounded.
+        # Its own guard, so a popup failure can never skip the sound.
+        with contextlib.suppress(Exception):
+            popup(event, payload.get("message"), payload.get("cwd"))
     try:
         play(select_sound(sys.platform, event, Path.is_file))
     except Exception:

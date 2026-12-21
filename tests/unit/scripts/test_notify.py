@@ -1,4 +1,4 @@
-"""Unit tier for ``.claude/scripts/notify.py``: the per-event sound map and how it plays.
+"""Unit tier for ``notify.py``: per-event sounds, popup content, clicks and fallbacks.
 
 Task 005's mapping table is the requirement, so the six platform x event paths are written
 out here as literals — copied from the task doc, never read back from ``NATIVE_SOUNDS`` —
@@ -8,14 +8,21 @@ The tier's no-I/O rule holds throughout: ``select_sound`` takes its existence pr
 an argument, ``play``'s two ``.is_file()`` calls are answered by a patched
 :meth:`pathlib.Path.is_file` over a set of names, the player is a recording stub in place
 of ``subprocess``/``shutil``, Windows' ``winsound`` is a stub carrying the real flag values,
-and ``main`` reads an in-memory ``StringIO``. Nothing here spawns a process, stats a file,
-or makes a sound. The one disk touch is loading the script by path, which is what an
+and ``main`` reads an in-memory ``StringIO``. The autouse ``forbid_popup_io`` guard rejects
+unfaked subprocess, PATH and project-root lookups; popup tests supply recording fakes.
+Nothing here spawns a process, posts a notification, stats a file, or makes a sound.
+The one disk touch is loading the script by path, which is what an
 ``import`` would be if ``.claude/`` were an importable package.
 """
 
 from __future__ import annotations
 
 import io
+import json
+import shlex
+import subprocess
+import sys
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import NamedTuple
@@ -49,6 +56,24 @@ SND_ASYNC = 0x0001
 #: ``subprocess.DEVNULL``'s value, so the stub answers a ``stdout=``/``stderr=`` check.
 DEVNULL = -3
 
+#: Environment values that must never become notifier options or a Code click target.
+REJECTED_BUNDLE_IDS: tuple[str, ...] = (
+    "-help",
+    "-version",
+    "-remove ALL",
+    "[x]",
+    "(a)",
+    "{a}",
+    '"q"',
+    "",
+    "com.example app",
+    "com.example\napp",
+    "com.example.é",
+    "a" * 256,
+    "com.microsoft.VSCode\n",
+    " com.microsoft.VSCode",
+)
+
 
 class FakeHost(NamedTuple):
     """What a faked POSIX host recorded.
@@ -63,9 +88,31 @@ class FakeHost(NamedTuple):
 
 
 @pytest.fixture
-def notify(repo_root: Path) -> ModuleType:
+def notify(repo_root: Path, monkeypatch: pytest.MonkeyPatch) -> ModuleType:
     """The hook script under test, loaded from its path in this checkout."""
+    monkeypatch.setattr(sys, "path", sys.path.copy())
     return load_script(repo_root, "notify")
+
+
+@pytest.fixture(autouse=True)
+def forbid_popup_io(notify: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fail on unfaked subprocess, PATH or repo lookup; tests must supply their own fakes."""
+
+    def forbidden(*args: object, **kwargs: object) -> None:
+        pytest.fail("Unit test reached an unfaked popup I/O boundary")
+
+    monkeypatch.setattr(notify, "project_root", forbidden)
+    monkeypatch.setattr(notify, "shutil", SimpleNamespace(which=forbidden))
+    monkeypatch.setattr(
+        notify,
+        "subprocess",
+        SimpleNamespace(
+            run=forbidden,
+            DEVNULL=subprocess.DEVNULL,
+            SubprocessError=subprocess.SubprocessError,
+        ),
+    )
+    monkeypatch.setattr(notify, "os", SimpleNamespace(environ={}, path=notify.os.path))
 
 
 def present(monkeypatch: pytest.MonkeyPatch, *paths: Path) -> None:
@@ -188,6 +235,7 @@ def stdin_payload(
     """
     monkeypatch.setattr(notify, "sys", SimpleNamespace(platform=platform, stdin=io.StringIO(text)))
     monkeypatch.setattr(notify, "Path", SimpleNamespace(is_file=lambda path: files_exist))
+    monkeypatch.setattr(notify, "popup", lambda event, message, cwd: None)
 
 
 # --------------------------------------------------------------------------------------
@@ -575,3 +623,487 @@ def test_main_returns_zero_even_when_playing_raises(
     monkeypatch.setattr(notify, "play", exploding_play)
 
     assert notify.main() == 0
+
+
+@pytest.mark.parametrize(
+    ("event", "subtitle", "fallback"),
+    [
+        ("Notification", "Needs your attention", "Claude is waiting for you."),
+        ("Stop", "Finished", "Claude finished responding; it is your turn."),
+        ("unknown", "Needs your attention", "Claude is waiting for you."),
+    ],
+)
+@pytest.mark.parametrize("message", [None, "", " \n\t", 42, {}, "Permission needed"])
+def test_popup_content_and_stdin_contract(
+    notify: ModuleType, event: str, subtitle: str, fallback: str, message: object
+) -> None:
+    """Both backends show the repo/event and payload body, with fixed missing-text defaults."""
+    root = Path("/projects/My Repo")
+    attempts = notify.popup_commands(
+        event, message, root, {}, {"terminal-notifier": "/bin/terminal-notifier"}.get
+    )
+    body = "Permission needed" if message == "Permission needed" else fallback
+    kind = "Stop" if event == "Stop" else "Notification"
+    assert len(attempts) == 2
+    assert attempts[0] == (
+        [
+            "/bin/terminal-notifier",
+            "-title",
+            "Claude Code — My Repo",
+            "-subtitle",
+            subtitle,
+            "-group",
+            f"claude-code:{kind}:/projects/My Repo",
+        ],
+        body,
+    )
+    argv, stdin = attempts[1]
+    assert argv[0] == "/usr/bin/osascript"
+    assert argv[argv.index("--") + 1 :] == [body, "Claude Code — My Repo", subtitle]
+    assert stdin is None
+    assert not {"-message", "-sender", "-appIcon", "-sound"}.intersection(attempts[0][0])
+
+
+@pytest.mark.parametrize("terminal", [None, "vscode", "iTerm.app"])
+@pytest.mark.parametrize(
+    "bundle",
+    [
+        None,
+        "com.microsoft.VSCode",
+        "com.microsoft.VSCodeInsiders",
+        "com.todesktop.230313mzl4w4u92",
+        "com.googlecode.iterm2",
+    ],
+)
+@pytest.mark.parametrize("code", [None, "/Applications/Code Editor/bin/code"])
+def test_click_targets_only_stable_vscode_or_the_host_bundle(
+    notify: ModuleType, terminal: str | None, bundle: str | None, code: str | None
+) -> None:
+    """Stable Code gets an exact quoted command; other hosts activate only their own bundle."""
+    env = {}
+    if terminal is not None:
+        env["TERM_PROGRAM"] = terminal
+    if bundle is not None:
+        env["__CFBundleIdentifier"] = bundle
+    root = Path("/projects/My Repo")
+    paths = {"terminal-notifier": "/bin/terminal-notifier", "code": code}
+    argv = notify.popup_commands("Stop", None, root, env, paths.get)[0][0]
+    if terminal == "vscode" and bundle in (None, "com.microsoft.VSCode") and code:
+        assert argv[7:] == ["-execute", f"exec {shlex.quote(code)} {shlex.quote(str(root))}"]
+    else:
+        assert argv[7:] == (["-activate", bundle] if bundle else [])
+
+
+@pytest.mark.parametrize(
+    "folder",
+    [
+        "space here",
+        "single'quote",
+        'double"quote',
+        "semi;colon",
+        "$(touch x)",
+        "`touch x`",
+        "-leading",
+        "[leading",
+        "mix '\"; $(touch x) `touch x`",
+    ],
+)
+def test_hostile_text_remains_data_in_both_popup_backends(notify: ModuleType, folder: str) -> None:
+    """Shell quoting preserves three words; AppleScript receives text only after its separator."""
+    root = Path("/projects") / folder
+    code = "/Applications/Code 'quoted' Editor/bin/code"
+    message = '-message ["body"]; $(touch x) `touch x`\nsecond line'
+    attempts = notify.popup_commands(
+        "Notification",
+        message,
+        root,
+        {"TERM_PROGRAM": "vscode"},
+        {"terminal-notifier": "/bin/terminal-notifier", "code": code}.get,
+    )
+    argv, stdin = attempts[0]
+    command = argv[argv.index("-execute") + 1]
+    assert command == f"exec {shlex.quote(code)} {shlex.quote(str(root))}"
+    assert shlex.split(command) == ["exec", code, str(root)]
+    assert stdin == message
+    script, script_stdin = attempts[1]
+    separator = script.index("--")
+    assert script[separator + 1 :] == [message, f"Claude Code — {folder}", "Needs your attention"]
+    source = script[2:separator:2]
+    assert all(text not in line for text in script[separator + 1 :] for line in source)
+    assert script_stdin is None
+
+
+@pytest.mark.parametrize("bundle", REJECTED_BUNDLE_IDS)
+@pytest.mark.parametrize("terminal", ["Apple_Terminal", "vscode"])
+def test_rejected_bundle_ids_have_no_click_action(
+    notify: ModuleType, bundle: str, terminal: str
+) -> None:
+    """Reject hostile IDs even when a VS Code terminal has the code CLI available."""
+    argv, body = notify.popup_commands(
+        "Stop",
+        "done",
+        Path("/repo"),
+        {"TERM_PROGRAM": terminal, "__CFBundleIdentifier": bundle},
+        {"terminal-notifier": "/bin/terminal-notifier", "code": "/bin/code"}.get,
+    )[0]
+    assert argv == [
+        "/bin/terminal-notifier",
+        "-title",
+        "Claude Code — repo",
+        "-subtitle",
+        "Finished",
+        "-group",
+        "claude-code:Stop:/repo",
+    ]
+    assert "-activate" not in argv
+    assert "-execute" not in argv
+    assert body == "done"
+
+
+@pytest.mark.parametrize(
+    "bundle",
+    ["com.apple.Terminal", "com.googlecode.iterm2", "com.example.my-app_test", "a" * 255],
+)
+@pytest.mark.parametrize("terminal", ["Apple_Terminal", "vscode"])
+def test_valid_bundle_ids_activate_the_host_unchanged(
+    notify: ModuleType, bundle: str, terminal: str
+) -> None:
+    """Accept normal hosts, hyphens, underscores and the inclusive 255-character limit."""
+    argv = notify.popup_commands(
+        "Stop",
+        None,
+        Path("/repo"),
+        {"TERM_PROGRAM": terminal, "__CFBundleIdentifier": bundle},
+        {"terminal-notifier": "/bin/terminal-notifier", "code": "/bin/code"}.get,
+    )[0][0]
+    assert argv[7:] == ["-activate", bundle]
+    assert "-execute" not in argv
+
+
+@pytest.mark.parametrize(
+    "bundle", [*REJECTED_BUNDLE_IDS, None, "com.microsoft.VSCode", "com.a_b-c"]
+)
+@pytest.mark.parametrize("leading", ["-", "[", "(", "{", '"'])
+def test_all_notifier_values_resist_combined_hostile_inputs(
+    notify: ModuleType, bundle: str | None, leading: str
+) -> None:
+    """Every option value stays nonempty and parser-safe; hostile body text stays on stdin."""
+    root = Path("/projects") / f"{leading}repo '\"; $(touch x) `touch x`\nnext"
+    message = f"{leading}body '\"; $(touch y) `touch y`\nnext"
+    env = {"TERM_PROGRAM": "vscode"}
+    if bundle is not None:
+        env["__CFBundleIdentifier"] = bundle
+    argv, stdin = notify.popup_commands(
+        "Notification",
+        message,
+        root,
+        env,
+        {
+            "terminal-notifier": "/bin/terminal-notifier",
+            "code": "/Applications/Code 'quoted' Editor/bin/code",
+        }.get,
+    )[0]
+    assert argv[0] == "/bin/terminal-notifier"
+    assert len(argv) >= 7
+    assert len(argv[1:]) % 2 == 0
+    for flag, value in zip(argv[1::2], argv[2::2], strict=True):
+        assert flag in {"-title", "-subtitle", "-group", "-activate", "-execute"}
+        assert value
+        assert not value.startswith(("-", "[", "(", "{", '"'))
+    assert all(message not in arg for arg in argv)
+    assert stdin == message
+
+
+def test_relative_code_lookup_is_made_absolute_without_reading_the_real_cwd(
+    notify: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A relative PATH result must become absolute for the click's minimal shell environment."""
+    monkeypatch.setattr(notify.os.path.os, "getcwd", lambda: "/fake cwd")
+    assert notify._click_args(
+        Path("/repo"), {"TERM_PROGRAM": "vscode"}, lambda name: "bin/code"
+    ) == [
+        "-execute",
+        "exec '/fake cwd/bin/code' /repo",
+    ]
+
+
+def test_notification_groups_are_distinct_per_repo_and_event(notify: ModuleType) -> None:
+    """Identically named repos at different paths must not replace each other's notifications."""
+    groups = []
+    for root in (Path("/one/repo"), Path("/two/repo")):
+        for event in ("Notification", "Stop"):
+            argv = notify.popup_commands(event, None, root, {}, lambda name: "/bin/notifier")[0][0]
+            groups.append(argv[argv.index("-group") + 1])
+    assert len(set(groups)) == 4
+
+
+@pytest.mark.parametrize("body", [None, '-message ["hostile"]; $(touch x)'])
+@pytest.mark.parametrize("returncode", [0, 1, 3, -9])
+def test_post_uses_bounded_list_subprocess_and_reports_exit_status(
+    notify: ModuleType, monkeypatch: pytest.MonkeyPatch, body: str | None, returncode: int
+) -> None:
+    """No shell or inherited stdin: only exit zero succeeds, with bounded discarded output."""
+    calls: list[tuple[list[str], dict[str, object]]] = []
+
+    def run(argv: list[str], **kwargs: object) -> SimpleNamespace:
+        calls.append((argv, kwargs))
+        return SimpleNamespace(returncode=returncode)
+
+    monkeypatch.setattr(notify.subprocess, "run", run)
+    argv = ["/fake/notifier", "-title", "Repo"]
+    assert notify._post(argv, body) is (returncode == 0)
+    assert calls == [
+        (
+            argv,
+            {
+                "check": False,
+                "input": body,
+                "stdin": DEVNULL if body is None else None,
+                "text": True,
+                "stdout": DEVNULL,
+                "stderr": DEVNULL,
+                "timeout": notify.POPUP_TIMEOUT_S,
+            },
+        )
+    ]
+    assert notify.POPUP_TIMEOUT_S == 2.0
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        OSError("missing"),
+        subprocess.SubprocessError("failed"),
+        subprocess.TimeoutExpired("notifier", 2.0),
+        ValueError("embedded null byte"),
+    ],
+)
+def test_post_suppresses_process_errors(
+    notify: ModuleType, monkeypatch: pytest.MonkeyPatch, error: Exception
+) -> None:
+    """Spawn errors and timeouts signal failure without escaping the posting boundary."""
+
+    def run(argv: list[str], **kwargs: object) -> None:
+        raise error
+
+    monkeypatch.setattr(notify.subprocess, "run", run)
+    assert notify._post(["/fake/notifier"], "body") is False
+
+
+@pytest.mark.parametrize("installed", [False, True])
+@pytest.mark.parametrize(
+    "outcome", [0, 3, OSError("missing"), subprocess.TimeoutExpired("notify", 2)]
+)
+@pytest.mark.parametrize("fallback_exit", [0, 1])
+def test_popup_resolves_repo_and_falls_back_only_when_needed(
+    notify: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    installed: bool,
+    outcome: int | Exception,
+    fallback_exit: int,
+) -> None:
+    """Drive command building and _post against fakes, including a failed fallback."""
+    roots: list[object] = []
+    calls: list[tuple[list[str], dict[str, object]]] = []
+
+    def project_root(cwd: object) -> Path:
+        roots.append(cwd)
+        return Path("/projects/Actual Repo")
+
+    def run(argv: list[str], **kwargs: object) -> SimpleNamespace:
+        calls.append((argv, kwargs))
+        if argv[0] == "/bin/terminal-notifier":
+            if isinstance(outcome, Exception):
+                raise outcome
+            return SimpleNamespace(returncode=outcome)
+        return SimpleNamespace(returncode=fallback_exit)
+
+    paths = {"terminal-notifier": "/bin/terminal-notifier"} if installed else {}
+    monkeypatch.setattr(notify, "project_root", project_root)
+    monkeypatch.setattr(notify.shutil, "which", paths.get)
+    monkeypatch.setattr(notify.os, "environ", {"__CFBundleIdentifier": "com.test.Terminal"})
+    monkeypatch.setattr(notify.subprocess, "run", run)
+    notify.popup("Stop", "done", "/projects/Actual Repo/nested")
+    assert roots == ["/projects/Actual Repo/nested"]
+    expected = ["/bin/terminal-notifier"] if installed else []
+    if not installed or outcome != 0:
+        expected.append("/usr/bin/osascript")
+    assert [argv[0] for argv, _ in calls] == expected
+    if installed:
+        assert calls[0][0] == [
+            "/bin/terminal-notifier",
+            "-title",
+            "Claude Code — Actual Repo",
+            "-subtitle",
+            "Finished",
+            "-group",
+            "claude-code:Stop:/projects/Actual Repo",
+            "-activate",
+            "com.test.Terminal",
+        ]
+        assert calls[0][1]["input"] == "done"
+    if expected[-1] == "/usr/bin/osascript":
+        argv = calls[-1][0]
+        assert argv[argv.index("--") + 1 :] == ["done", "Claude Code — Actual Repo", "Finished"]
+
+
+@pytest.mark.parametrize("event", ["Notification", "Stop"])
+@pytest.mark.parametrize("platform", ["darwin", "linux", "win32"])
+def test_main_posts_payload_before_sound_only_on_macos(
+    notify: ModuleType, monkeypatch: pytest.MonkeyPatch, event: str, platform: str
+) -> None:
+    """The hook forwards message/cwd and event unchanged, posting before the guaranteed sound."""
+    stdin_payload(
+        monkeypatch,
+        notify,
+        json.dumps(
+            {
+                "hook_event_name": event,
+                "message": "permission",
+                "cwd": "/repo/subdir",
+            }
+        ),
+        platform=platform,
+    )
+    calls: list[tuple[object, ...]] = []
+    monkeypatch.setattr(notify, "popup", lambda *args: calls.append(("popup", *args)))
+    monkeypatch.setattr(notify, "play", lambda path: calls.append(("sound", path)))
+    assert notify.main() == 0
+    expected: list[tuple[object, ...]] = []
+    if platform == "darwin":
+        expected.append(("popup", event, "permission", "/repo/subdir"))
+    sound = next(path for host, kind, path in MAPPING if host == platform and kind == event)
+    expected.append(("sound", Path(sound)))
+    assert calls == expected
+
+
+@pytest.mark.parametrize("boundary", ["popup", "_post"])
+@pytest.mark.parametrize(
+    "error", [RuntimeError("broken"), OSError("missing"), subprocess.TimeoutExpired("popup", 2)]
+)
+def test_main_keeps_sound_and_zero_exit_after_popup_failure(
+    notify: ModuleType, monkeypatch: pytest.MonkeyPatch, boundary: str, error: Exception
+) -> None:
+    """Even unexpected posting exceptions cannot prevent sound or break the hook exit status."""
+    real_popup = notify.popup
+    stdin_payload(monkeypatch, notify, '{"hook_event_name": "Stop"}')
+    monkeypatch.setattr(notify, "popup", real_popup)
+    monkeypatch.setattr(notify, "project_root", lambda cwd: Path("/repo"))
+    monkeypatch.setattr(notify.shutil, "which", lambda name: None)
+    raised: list[str] = []
+
+    def fail(*args: object) -> None:
+        raised.append(boundary)
+        raise error
+
+    monkeypatch.setattr(notify, boundary, fail)
+    played = record_play(monkeypatch, notify)
+    assert notify.main() == 0
+    assert raised == [boundary]
+    assert played == [Path("/System/Library/Sounds/Funk.aiff")]
+
+
+@pytest.mark.parametrize(
+    "root", ["repo", "./repo", "../x", "--install-extension=evil", "-n", "", "."]
+)
+@pytest.mark.parametrize(
+    "bundle", [None, "com.microsoft.VSCode", "com.apple.Terminal", "-help", ""]
+)
+def test_relative_roots_never_become_click_commands(
+    notify: ModuleType, root: str, bundle: str | None
+) -> None:
+    """Relative roots must activate a valid host or offer no click action, even with Code."""
+    env = {"TERM_PROGRAM": "vscode"}
+    if bundle is not None:
+        env["__CFBundleIdentifier"] = bundle
+    paths = {"terminal-notifier": "/bin/terminal-notifier", "code": "/bin/code"}
+    expected = (
+        ["-activate", bundle] if bundle in ("com.microsoft.VSCode", "com.apple.Terminal") else []
+    )
+    assert notify._click_args(Path(root), env, paths.get) == expected
+    argv = notify.popup_commands("Stop", None, Path(root), env, paths.get)[0][0]
+    assert "-execute" not in argv
+    assert argv[7:] == expected
+
+
+@pytest.mark.parametrize("root", ["/repo", "/tmp/--flag", "/tmp/-n x", "/"])
+def test_absolute_click_targets_remain_one_absolute_argument(notify: ModuleType, root: str) -> None:
+    """Code receives the exact absolute folder as its final word, never an option."""
+    paths = {"terminal-notifier": "/bin/terminal-notifier", "code": "/bin/code"}
+    argv = notify.popup_commands("Stop", None, Path(root), {"TERM_PROGRAM": "vscode"}, paths.get)[
+        0
+    ][0]
+    words = shlex.split(argv[argv.index("-execute") + 1])
+    assert words == ["exec", "/bin/code", root]
+    assert words[-1].startswith("/")
+
+
+@pytest.mark.parametrize(
+    "root", ["repo", "./repo", "../x", "--install-extension=evil", "-n", "", "."]
+)
+def test_popup_absolutizes_root_before_building_commands(
+    notify: ModuleType, monkeypatch: pytest.MonkeyPatch, root: str
+) -> None:
+    """A fake cwd anchors relative roots before either the title or click is built."""
+    roots: list[Path] = []
+
+    def commands(
+        event: str,
+        message: object,
+        project: Path,
+        env: Mapping[str, str],
+        which: Callable[[str], str | None],
+    ) -> list[tuple[list[str], str | None]]:
+        roots.append(project)
+        return []
+
+    monkeypatch.setattr(notify, "project_root", lambda cwd: Path(root))
+    monkeypatch.setattr(notify.os.path.os, "getcwd", lambda: "/fake cwd")
+    monkeypatch.setattr(notify, "popup_commands", commands)
+    notify.popup("Stop", None, "payload cwd")
+    assert roots == [Path("/fake cwd") / root]
+    assert roots[0].is_absolute()
+
+
+def test_filesystem_root_title_names_the_root_in_both_backends(notify: ModuleType) -> None:
+    """The filesystem root must display '/' rather than an empty project name."""
+    attempts = notify.popup_commands(
+        "Stop", None, Path("/"), {}, {"terminal-notifier": "/bin/terminal-notifier"}.get
+    )
+    argv = attempts[0][0]
+    assert argv[argv.index("-title") + 1] == "Claude Code — /"
+    script = attempts[1][0]
+    assert script[script.index("--") + 2] == "Claude Code — /"
+
+
+@pytest.mark.parametrize("entry", ["popup", "main"])
+@pytest.mark.parametrize("notifier_raises", [False, True])
+def test_nul_message_failure_tries_osascript_and_preserves_sound(
+    notify: ModuleType, monkeypatch: pytest.MonkeyPatch, entry: str, notifier_raises: bool
+) -> None:
+    """A failed NUL-bearing post still tries the fallback; main keeps its sound and zero exit."""
+    message = "before\x00after"
+    real_popup = notify.popup
+    stdin_payload(monkeypatch, notify, json.dumps({"hook_event_name": "Stop", "message": message}))
+    monkeypatch.setattr(notify, "popup", real_popup)
+    monkeypatch.setattr(notify, "project_root", lambda cwd: Path("/repo"))
+    monkeypatch.setattr(notify.shutil, "which", {"terminal-notifier": "/bin/terminal-notifier"}.get)
+    calls: list[tuple[list[str], dict[str, object]]] = []
+
+    def run(argv: list[str], **kwargs: object) -> SimpleNamespace:
+        calls.append((argv, kwargs))
+        if argv[0] == "/bin/terminal-notifier" and not notifier_raises:
+            return SimpleNamespace(returncode=1)
+        raise ValueError("embedded null byte")
+
+    monkeypatch.setattr(notify.subprocess, "run", run)
+    played = record_play(monkeypatch, notify)
+    if entry == "main":
+        assert notify.main() == 0
+        assert played == [Path("/System/Library/Sounds/Funk.aiff")]
+    else:
+        assert notify.popup("Stop", message, None) is None
+    assert [argv[0] for argv, _ in calls] == ["/bin/terminal-notifier", "/usr/bin/osascript"]
+    assert calls[0][1]["input"] == message
+    script = calls[1][0]
+    assert script[script.index("--") + 1] == message

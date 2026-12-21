@@ -2,6 +2,7 @@
 
 import argparse
 import io
+import re
 import signal
 import subprocess
 import sys
@@ -829,12 +830,15 @@ def test_ok_without_text_cannot_complete_debate(
     assert debate.main(ARGS) == code
     report = debate_files[Path("report.md")]
     assert report.startswith(f"DEBATE: {status}\n")
+    header = report.split("\n\n", 1)[0]
+    seats = report.split("\n## Seats\n", 1)[1]
+    assert re.search(rf"\b{phase}\b[^\n·]*\bok\b(?! without text)", header + "\n" + seats) is None
     if phase == "propose":
         assert "0 valid proposals" in report
     elif phase == "critique":
         assert "SEATS: proposed 4/4 · critiqued 0/4 · judge claude:fable ok" in report
     else:
-        assert "REASON: judge ok:" in report
+        assert "REASON: judge ok without text: 3s" in report
 
 
 def test_ok_texts_excludes_missing_and_rejected_answers(debate: ModuleType) -> None:
@@ -862,7 +866,8 @@ def test_ok_texts_excludes_missing_and_rejected_answers(debate: ModuleType) -> N
         (("critique-D",), True, "ABCD", "ABC", "ok", 1, "degraded", None),
         (("critique-A", "critique-B", "critique-C", "critique-D"), True, "ABCD", "",
          "ok", 1, "degraded", None),
-        (("judge",), True, "ABCD", "ABCD", "ok without text", 5, "failed", "judge ok: 3s"),
+        (("judge",), True, "ABCD", "ABCD", "ok without text", 5, "failed",
+         "judge ok without text: 3s"),
     ],
 )
 def test_textless_answers_agree_across_report_and_downstream_inputs(

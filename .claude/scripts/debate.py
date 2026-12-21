@@ -93,10 +93,18 @@ class Seat(NamedTuple):
 
 
 class CallResult(NamedTuple):
-    """The classified outcome of one headless call and its one-line detail."""
+    """The classified outcome of one headless call, its one-line detail, and its answer.
+
+    Attributes:
+        outcome: How the call was classified.
+        detail: The one-line detail shown in the report.
+        text: The validated output, set only for ``ok`` — the one read of the seat's output
+            (or the text extracted from its transcript), carried to every later consumer.
+    """
 
     outcome: CallOutcome
     detail: str
+    text: str | None = None
 
 
 #: The roles a debate can run for, in the order ``--help`` lists them.
@@ -484,7 +492,8 @@ def read_prompt_file(name: str) -> str:
 def build_prompt(
     phase: Phase,
     role: Role,
-    brief: Path,
+    prompts: Mapping[str, str],
+    brief: str,
     proposals: Mapping[str, str],
     critiques: Mapping[str, str],
     own: str | None,
@@ -492,25 +501,24 @@ def build_prompt(
     """Compose one seat's prompt: phase contract, role, brief, then the anonymised inputs.
 
     Vendor and model names never appear — seats are ``Seat A``… so a critic judges content.
+    It opens no file: the prompt files and the brief are read once, by :func:`preflight`.
 
     Args:
         phase: The phase being run.
         role: The debate's role.
-        brief: The brief file KASPER wrote, passed verbatim.
+        prompts: The prompt files' texts by stem (each phase and the role), from pre-flight.
+        brief: The text of the brief KASPER wrote, passed verbatim.
         proposals: Valid proposals by label (critique and judge phases).
         critiques: Valid critiques by label (judge phase only).
         own: The critic's own label, marked ``(yours)``; ``None`` otherwise.
 
     Returns:
         The prompt text, sent on stdin.
-
-    Raises:
-        OSError: A prompt file or the brief is unreadable.
     """
     parts = [
-        read_prompt_file(phase),
-        f"## Role: {role}\n\n{read_prompt_file(role)}",
-        f"## Brief\n\n{brief.read_text(encoding='utf-8').strip()}",
+        prompts[phase],
+        f"## Role: {role}\n\n{prompts[role]}",
+        f"## Brief\n\n{brief.strip()}",
     ]
     if phase != "propose":
         sections = [
@@ -648,39 +656,6 @@ def agy_stdin(prompt: str) -> str:
     return json.dumps({"event": "user", "message": {"content": prompt}}) + "\n"
 
 
-def extract_agy_response(log: Path, out: Path) -> str | None:
-    """Write the seat's answer — the last ``agent_response`` message — from agy's event stream.
-
-    The stream's ``result.response`` concatenates every assistant message, interim chatter
-    included, so only the highest ``step_index`` of the result's own conversation is the
-    answer. Lines that are not JSON objects (stderr shares the transcript) are skipped. agy
-    exits 0 even when an Ask was auto-denied and the turn cut short, so a non-empty
-    ``denied_actions`` invalidates the seat too.
-
-    Args:
-        log: The call's transcript (stdout and stderr).
-        out: Where the answer is written; left untouched when there is none.
-
-    Returns:
-        ``None`` when the answer was written, else why the seat has no valid answer.
-
-    Raises:
-        OSError: ``out`` could not be written.
-    """
-    try:
-        # surrogateescape keeps undecodable bytes visible, so agy_events can skip those lines.
-        # Read whole, like every other seat's output (classify_output); no vendor is capped.
-        raw = log.read_text(encoding="utf-8", errors="surrogateescape")
-    except OSError as exc:
-        return f"transcript unreadable: {exc}"
-    text, problem = agy_seat_text(raw)
-    if text is None:
-        return problem
-    # agy_seat_text guarantees ``text`` encodes as UTF-8, so this write cannot fail on content.
-    out.write_text(text, encoding="utf-8")
-    return None
-
-
 def agy_seat_text(raw: str) -> tuple[str, None] | tuple[None, str]:
     """The untrusted-input boundary for agy output: a valid seat text, or why there is none.
 
@@ -688,6 +663,12 @@ def agy_seat_text(raw: str) -> tuple[str, None] | tuple[None, str]:
     ``(text, None)`` — the last ``agent_response`` of the result's conversation, non-blank and
     guaranteed to encode as UTF-8 — or ``(None, reason)``, which the caller reports as the
     seat's ``empty`` outcome.
+
+    The stream's ``result.response`` concatenates every assistant message, interim chatter
+    included, so only the highest ``step_index`` of the result's own conversation is the
+    answer. Lines that are not JSON objects (stderr shares the transcript) are skipped. agy
+    exits 0 even when an Ask was auto-denied and the turn cut short, so a non-empty
+    ``denied_actions`` invalidates the seat too.
 
     Args:
         raw: The transcript, decoded with ``surrogateescape``.
@@ -885,28 +866,29 @@ def agy_step_problem(raw: str, tools: frozenset[str] | None) -> str | None:
     return None
 
 
-def extract_gemini_response(log: Path, out: Path) -> str | None:
-    """Write an agy debate seat's answer only when the run was Gemini and used no subagent.
+def extract_gemini_response(log: Path) -> tuple[str, None] | tuple[None, str]:
+    """Extract an agy debate seat's answer when the run was Gemini and used no subagent.
+
+    The transcript is read exactly once, here: the model check, the step check and the answer
+    (:func:`agy_seat_text`) all work from that one read. Nothing is written.
 
     Args:
         log: The call's transcript (stdout and stderr).
-        out: Where the answer is written; left untouched when there is none.
 
     Returns:
-        ``None`` when the answer was written, else why the seat has no valid answer: the
-        model problem, the step problem, or what :func:`extract_agy_response` reports.
-
-    Raises:
-        OSError: ``out`` could not be written.
+        ``(text, None)`` — the answer, non-blank and encodable as UTF-8 — or ``(None, why)``:
+        the transcript could not be read, the model problem, the step problem, or what
+        :func:`agy_seat_text` reports.
     """
-    try:
-        raw = log.read_text(encoding="utf-8", errors="surrogateescape")
-    except OSError as exc:
-        return f"transcript unreadable: {exc}"
-    problem = agy_model_problem(raw) or agy_step_problem(raw, None)
+    # surrogateescape keeps undecodable bytes visible, so agy_events can skip those lines.
+    # Read whole, like every other seat's output (classify_output); no vendor is capped.
+    stream = codex_seat.read_once(log, errors="surrogateescape")
+    if stream.text is None:
+        return None, f"transcript unreadable: {stream.error}"
+    problem = agy_model_problem(stream.text) or agy_step_problem(stream.text, None)
     if problem is not None:
-        return problem
-    return extract_agy_response(log, out)
+        return None, problem
+    return agy_seat_text(stream.text)
 
 
 #: The vendor seam: vendor name → argv builder. A new vendor is one function, one entry here,
@@ -921,11 +903,13 @@ VENDOR_ARGV: dict[str, Callable[[Path, Seat, Role, Path, Sequence[str]], list[st
 #: Vendors whose prompt is framed before it becomes ``<out>.prompt``; others get it verbatim.
 STDIN_FRAMES: dict[str, Callable[[str], str]] = {"agy": agy_stdin}
 
+#: Reads a call's transcript — its one read — and returns ``(answer, None)``, the answer
+#: non-blank and encodable as UTF-8, or ``(None, why there is none)``. It writes nothing.
+Extractor = Callable[[Path], tuple[str, None] | tuple[None, str]]
+
 #: Vendors whose answer is extracted from the transcript after exit 0; their stdout goes to
 #: the transcript, as for :data:`WRITES_OUT`.
-RESPONSE_EXTRACTORS: dict[str, Callable[[Path, Path], str | None]] = {
-    "agy": extract_gemini_response
-}
+RESPONSE_EXTRACTORS: dict[str, Extractor] = {"agy": extract_gemini_response}
 
 #: A vendor's exit code meaning its own deadline passed — classified ``timeout``.
 TIMEOUT_EXITS: dict[str, int] = {"agy": AGY_TIMEOUT_EXIT}
@@ -986,8 +970,31 @@ def validate_output(text: str, phase: Phase, role: Role, others: Sequence[str] =
     return None
 
 
+def classify_text(text: str, started: float, validate: Callable[[str], str | None]) -> CallResult:
+    """Classify a seat's output text by its shape; it opens no file.
+
+    Args:
+        text: The seat's output, as its one read (or its extractor) returned it.
+        started: Wall-clock time just before the call launched.
+        validate: Returns the first offending heading, or ``None``.
+
+    Returns:
+        ``empty``, ``invalid``, or ``ok`` — with elapsed seconds as its detail and ``text``
+        carried in the result's ``text`` field.
+    """
+    if not text.strip():
+        return CallResult("empty", "no output")
+    missing = validate(text)
+    if missing is not None:
+        return CallResult("invalid", f"missing `{missing}`")
+    return CallResult("ok", f"{round(time.time() - started)}s", text)
+
+
 def classify_output(out: Path, started: float, validate: Callable[[str], str | None]) -> CallResult:
     """Classify a call that exited 0 by the freshness and shape of its output file.
+
+    This is the one read a run makes of ``out``: an ``ok`` result carries the text, and no
+    later step re-opens the file.
 
     Args:
         out: The call's output file.
@@ -1002,20 +1009,19 @@ def classify_output(out: Path, started: float, validate: Callable[[str], str | N
     try:
         if out.stat().st_mtime < started - MTIME_SLACK_SECONDS:
             return CallResult("empty", "stale output")
-        text = out.read_text(encoding="utf-8")
     except FileNotFoundError:
         return CallResult("empty", "no output")
     except OSError as exc:
         return CallResult("failed", safe_text(f"output unreadable: {exc}"))
-    except UnicodeDecodeError:
+    read = codex_seat.read_once(out)
+    if read.text is not None:
+        return classify_text(read.text, started, validate)
+    if isinstance(read.error, FileNotFoundError):
+        return CallResult("empty", "no output")
+    if isinstance(read.error, UnicodeDecodeError):
         # Vendor-written bytes: undecodable output is no answer, never replaced characters.
         return CallResult("empty", "output is not valid UTF-8")
-    if not text.strip():
-        return CallResult("empty", "no output")
-    missing = validate(text)
-    if missing is not None:
-        return CallResult("invalid", f"missing `{missing}`")
-    return CallResult("ok", f"{round(time.time() - started)}s")
+    return CallResult("failed", safe_text(f"output unreadable: {read.error}"))
 
 
 def run_call(
@@ -1028,7 +1034,7 @@ def run_call(
     validate: Callable[[str], str | None],
     taskkill: Path | None = None,
     *,
-    extract: Callable[[Path, Path], str | None] | None = None,
+    extract: Extractor | None = None,
     timeout_exit: int | None = None,
     cwd: Path | None = None,
 ) -> CallResult:
@@ -1040,7 +1046,9 @@ def run_call(
     debate. Outcomes are classified in a fixed order: launch error → ``failed``;
     timeout → ``timeout`` (group killed, bounded wait); non-zero exit → ``failed`` whatever the
     file holds; an output file that exists but cannot be read → ``failed``;
-    missing/blank/stale file → ``empty``; a bad section → ``invalid``; else ``ok``.
+    missing/blank/stale file → ``empty``; a bad section → ``invalid``; else ``ok``, carrying
+    the validated text. With ``extract`` the answer comes from the transcript: it is
+    classified in memory and ``out`` is written only as the on-disk record, never read back.
 
     Args:
         argv: The resolved command.
@@ -1051,8 +1059,8 @@ def run_call(
         writes_out: True when the CLI writes ``out`` itself; else stdout is written there.
         validate: Returns the first offending heading of a text, or ``None``.
         taskkill: The resolved ``taskkill`` on Windows, for the group kill.
-        extract: After exit 0, writes the answer from ``(log, out)`` and returns ``None``, or
-            returns why there is none — then the call is ``empty`` with that detail.
+        extract: After exit 0, reads the answer from ``log`` (an :data:`Extractor`); when
+            there is none the call is ``empty`` with the extractor's reason as its detail.
         timeout_exit: An exit code meaning the CLI's own deadline passed — ``timeout``.
         cwd: The working directory for the call; the caller's own when None.
 
@@ -1097,11 +1105,14 @@ def run_call(
         return CallResult("timeout", f"exit {returncode}: the CLI's own deadline passed")
     if returncode != 0:
         return CallResult("failed", f"exit {returncode}")
-    if extract is not None:
-        problem = extract(log, out)
-        if problem is not None:
-            return CallResult("empty", safe_text(problem))
-    return classify_output(out, started, validate)
+    if extract is None:
+        return classify_output(out, started, validate)
+    answer = extract(log)
+    if answer[0] is None:
+        return CallResult("empty", safe_text(answer[1]))
+    # The extractor guarantees the text encodes as UTF-8, so this cannot fail on content.
+    out.write_text(answer[0], encoding="utf-8")
+    return classify_text(answer[0], started, validate)
 
 
 def hook_canary_snapshot(project: Path) -> tuple[frozenset[str], float | None]:
@@ -1215,11 +1226,33 @@ def run_phase(
     return results
 
 
+def answer_text(result: CallResult | None) -> str | None:
+    """The one definition of a usable answer: the text of a call that ran ``ok`` and carries it.
+
+    Every count, header figure, complete/degraded decision and next-phase input goes through
+    this, so none of them can disagree about which seats answered.
+
+    Returns:
+        The validated text, or ``None`` — the call did not run, is not ``ok``, or is ``ok``
+        with no text.
+    """
+    return result.text if result is not None and result.outcome == "ok" else None
+
+
+def outcome_label(result: CallResult | None) -> str:
+    """Name a call's outcome for the report; an ``ok`` that carries no text never reads ``ok``."""
+    if result is None:
+        return "not run"
+    if result.outcome == "ok" and answer_text(result) is None:
+        return "ok without text"
+    return result.outcome
+
+
 def seat_detail(result: CallResult | None) -> str:
     """Render one phase outcome for ``## Seats``: ``ok (212s)``, ``timeout (900s)``, ``not run``."""
     if result is None:
-        return "not run"
-    return f"{result.outcome} ({safe_text(result.detail)})"
+        return outcome_label(result)
+    return f"{outcome_label(result)} ({safe_text(result.detail)})"
 
 
 def write_report(
@@ -1232,7 +1265,7 @@ def write_report(
     calls_cap: int,
     reason: str | None,
     body: str,
-) -> None:
+) -> str:
     """Write the report: the script's header lines, the body, then the seat mapping.
 
     Every vendor-influenced value in a header or seat line goes through :func:`safe_text`, so
@@ -1250,15 +1283,18 @@ def write_report(
         reason: The one-line failure reason; required when ``status`` is ``failed``.
         body: The judge's answer, or the failure body.
 
+    Returns:
+        The report's text as written, so the caller can echo it without reading it back.
+
     Raises:
         OSError: The report could not be written.
     """
     proposers = [seat for seat in seats if seat.label != JUDGE_LABEL]
     judge = next(seat for seat in seats if seat.label == JUDGE_LABEL)
-    proposed = sum(r.outcome == "ok" for r in results.get("propose", {}).values())
-    critiqued = sum(r.outcome == "ok" for r in results.get("critique", {}).values())
+    proposed = len(ok_texts(results.get("propose", {})))
+    critiqued = len(ok_texts(results.get("critique", {})))
     judge_result = results.get("judge", {}).get(JUDGE_LABEL)
-    judge_state = judge_result.outcome if judge_result else "not run"
+    judge_state = outcome_label(judge_result)
     total = len(proposers)
     lines = [
         f"DEBATE: {status}",
@@ -1282,6 +1318,7 @@ def write_report(
     # Encoded once through backslashreplace, so no character anywhere can fail the write.
     text = ("\n".join(lines) + "\n").encode("utf-8", REPORT_ERRORS).decode("utf-8")
     out.write_text(text, encoding="utf-8")
+    return text
 
 
 def failure_body(seat_dir: Path) -> str:
@@ -1317,19 +1354,17 @@ def print_plan(
     role: Role,
     proposers: Sequence[Seat],
     judge: Seat,
-    brief: Path,
+    prompts: Mapping[str, str],
+    brief: str,
     seat_dir: Path,
     deny: Sequence[str],
     critique: bool,
 ) -> None:
-    """Print every planned call, phase by phase, without running or writing anything.
+    """Print every planned call, phase by phase, without running, reading or writing anything.
 
     Each line is the ``describe_argv`` form: the argv, then an excerpt of the prompt that
     goes on **stdin** (never on argv), its length in brackets. Unresolved CLIs show their
-    bare name, with a note on stderr.
-
-    Raises:
-        OSError: A prompt file or the brief is unreadable.
+    bare name, with a note on stderr. ``prompts`` and ``brief`` are pre-flight's texts.
     """
     vendors = {seat.vendor for seat in [*proposers, judge]}
     exes = codex_seat.resolve_executables(vendors)
@@ -1357,6 +1392,7 @@ def print_plan(
             prompt = build_prompt(
                 phase,
                 role,
+                prompts,
                 brief,
                 placeholders,
                 critiques if critique else {},
@@ -1398,10 +1434,20 @@ def failed(code: int, reason: str, seat_dir: Path) -> Outcome:
     return "failed", code, safe_text(reason), failure_body(seat_dir)
 
 
+def ok_texts(results: Mapping[str, CallResult]) -> dict[str, str]:
+    """The validated text of every ``ok`` call in one phase, by label — no file is opened."""
+    return {
+        label: text
+        for label, result in results.items()
+        if (text := answer_text(result)) is not None
+    }
+
+
 def propose_phase(
     call: PhaseCall,
     role: Role,
-    brief: Path,
+    prompts: Mapping[str, str],
+    brief: str,
     seats: Sequence[Seat],
     seat_dir: Path,
     stop: threading.Event,
@@ -1409,30 +1455,29 @@ def propose_phase(
     """Run the propose phase and check the canary and quorum.
 
     Returns:
-        The valid proposals' texts by label, or the failed :data:`Outcome` that ends the debate.
+        The valid proposals' texts by label — each the text its call validated — or the
+        failed :data:`Outcome` that ends the debate.
 
     Raises:
-        OSError: A prompt, the brief, or a seat file is unreadable.
+        OSError: A seat's prompt, output or transcript file could not be written.
     """
-    prompt = build_prompt("propose", role, brief, {}, {}, None)
+    prompt = build_prompt("propose", role, prompts, brief, {}, {}, None)
     results = call("propose", seats, {seat.label: prompt for seat in seats}, {})
     if stop.is_set():
         return failed(EXIT_VENDOR_UNUSABLE, CANARY_REASON, seat_dir)
-    ok_seats = [s for s in seats if s.label in results and results[s.label].outcome == "ok"]
-    ok_vendors = {seat.vendor for seat in ok_seats}
-    if len(ok_seats) < QUORUM_PROPOSALS or len(ok_vendors) < QUORUM_VENDORS:
-        reason = f"{len(ok_seats)} valid proposals from {len(ok_vendors)} vendors"
+    proposals = ok_texts(results)
+    ok_vendors = {seat.vendor for seat in seats if seat.label in proposals}
+    if len(proposals) < QUORUM_PROPOSALS or len(ok_vendors) < QUORUM_VENDORS:
+        reason = f"{len(proposals)} valid proposals from {len(ok_vendors)} vendors"
         return failed(EXIT_NO_ANSWER, reason, seat_dir)
-    return {
-        seat.label: (seat_dir / f"propose-{seat.label}.md").read_text(encoding="utf-8")
-        for seat in ok_seats
-    }
+    return proposals
 
 
 def critique_phase(
     call: PhaseCall,
     role: Role,
-    brief: Path,
+    prompts: Mapping[str, str],
+    brief: str,
     seats: Sequence[Seat],
     proposals: Mapping[str, str],
     seat_dir: Path,
@@ -1441,32 +1486,33 @@ def critique_phase(
     """Run the critique phase for every proposer whose proposal is valid.
 
     Returns:
-        The valid critiques' texts by label, or the failed :data:`Outcome` of a canary trip.
+        The valid critiques' texts by label — each the text its call validated — or the
+        failed :data:`Outcome` of a canary trip.
 
     Raises:
-        OSError: A prompt, the brief, or a seat file is unreadable.
+        OSError: A seat's prompt, output or transcript file could not be written.
     """
     critics = [seat for seat in seats if seat.label in proposals]
     labels = [seat.label for seat in critics]
     results = call(
         "critique",
         critics,
-        {s.label: build_prompt("critique", role, brief, proposals, {}, s.label) for s in critics},
+        {
+            seat.label: build_prompt("critique", role, prompts, brief, proposals, {}, seat.label)
+            for seat in critics
+        },
         {label: [other for other in labels if other != label] for label in labels},
     )
     if stop.is_set():
         return failed(EXIT_VENDOR_UNUSABLE, CANARY_REASON, seat_dir)
-    return {
-        label: (seat_dir / f"critique-{label}.md").read_text(encoding="utf-8")
-        for label, result in results.items()
-        if result.outcome == "ok"
-    }
+    return ok_texts(results)
 
 
 def judge_phase(
     call: PhaseCall,
     role: Role,
-    brief: Path,
+    prompts: Mapping[str, str],
+    brief: str,
     judge: Seat,
     proposals: Mapping[str, str],
     critiques: Mapping[str, str],
@@ -1476,12 +1522,12 @@ def judge_phase(
     """Run the judge and map its outcome: timeout → exit 4, any other non-ok → exit 5.
 
     Returns:
-        The judge's answer, or the failed :data:`Outcome`.
+        The judge's answer — the text its call validated — or the failed :data:`Outcome`.
 
     Raises:
-        OSError: A prompt, the brief, or the judge's file is unreadable.
+        OSError: The judge's prompt, output or transcript file could not be written.
     """
-    prompt = build_prompt("judge", role, brief, proposals, critiques, None)
+    prompt = build_prompt("judge", role, prompts, brief, proposals, critiques, None)
     verdict = call("judge", [judge], {JUDGE_LABEL: prompt}, {})[JUDGE_LABEL]
     if stop.is_set():
         return failed(EXIT_VENDOR_UNUSABLE, CANARY_REASON, seat_dir)
@@ -1489,15 +1535,18 @@ def judge_phase(
         return failed(EXIT_JUDGE_TIMEOUT, f"judge timed out after {verdict.detail}", seat_dir)
     if verdict.outcome == "invalid":
         return failed(EXIT_NO_ANSWER, f"judge output {verdict.detail}", seat_dir)
-    if verdict.outcome != "ok":
-        return failed(EXIT_NO_ANSWER, f"judge {verdict.outcome}: {verdict.detail}", seat_dir)
-    return (seat_dir / f"{JUDGE_LABEL}.md").read_text(encoding="utf-8")
+    answer = answer_text(verdict)
+    if answer is None:
+        reason = f"judge {outcome_label(verdict)}: {verdict.detail}"
+        return failed(EXIT_NO_ANSWER, reason, seat_dir)
+    return answer
 
 
 def run_phases(
     call: PhaseCall,
     role: Role,
-    brief: Path,
+    prompts: Mapping[str, str],
+    brief: str,
     seats: Sequence[Seat],
     judge: Seat,
     results: Results,
@@ -1507,32 +1556,33 @@ def run_phases(
 ) -> Outcome:
     """Run propose → critique → judge and decide complete, degraded, or failed.
 
+    Args:
+        prompts: The prompt files' texts by stem, from pre-flight.
+        brief: The brief's text, from pre-flight.
+
     Returns:
         The debate's :data:`Outcome`.
     """
     try:
-        proposals = propose_phase(call, role, brief, seats, seat_dir, stop)
+        proposals = propose_phase(call, role, prompts, brief, seats, seat_dir, stop)
         if isinstance(proposals, tuple):
             return proposals
         critiques: dict[str, str] = {}
         if critique:
-            reviewed = critique_phase(call, role, brief, seats, proposals, seat_dir, stop)
+            reviewed = critique_phase(call, role, prompts, brief, seats, proposals, seat_dir, stop)
             if isinstance(reviewed, tuple):
                 return reviewed
             critiques = reviewed
-        answer = judge_phase(call, role, brief, judge, proposals, critiques, seat_dir, stop)
-    # A seat file is re-read after classify_output passed it; a surviving descendant can still
-    # rewrite it with undecodable bytes in between — that ends in a report, never a traceback.
-    except (OSError, UnicodeDecodeError) as exc:
+        answer = judge_phase(
+            call, role, prompts, brief, judge, proposals, critiques, seat_dir, stop
+        )
+    # Nothing is read here: only a call's own files failing to be written (run_call) lands.
+    except OSError as exc:
         return failed(EXIT_BAD_ARGUMENTS, safe_text(f"seat file error: {exc}"), seat_dir)
     if isinstance(answer, tuple):
         return answer
     phases: tuple[Phase, ...] = ("propose", "critique") if critique else ("propose",)
-    every_ok = all(
-        len(results.get(phase, {})) == len(seats)
-        and all(r.outcome == "ok" for r in results.get(phase, {}).values())
-        for phase in phases
-    )
+    every_ok = all(len(ok_texts(results.get(phase, {}))) == len(seats) for phase in phases)
     if every_ok:
         return "complete", 0, None, answer
     return "degraded", EXIT_DEGRADED, None, answer
@@ -1555,12 +1605,13 @@ def finish_report(
     status, code, reason, body = outcome
     calls = sum(len(phase) for phase in results.values())
     try:
-        write_report(out, role, status, seats, results, calls, max_calls, reason, body)
+        report = write_report(out, role, status, seats, results, calls, max_calls, reason, body)
     except OSError as exc:
         message = f"cannot write the report {out}: {exc} — seat files: {seat_dir}"
         print(safe_text(message), file=sys.stderr)
         return EXIT_BAD_ARGUMENTS
-    echo_report(out)
+    # The head — header lines and the first lines of the answer — from the text just written.
+    print("\n".join(report.splitlines()[:ECHO_LINES]))
     return code
 
 
@@ -1573,14 +1624,19 @@ def preflight(
     critique: bool,
     dry_run: bool,
     project: Path,
-) -> tuple[list[Seat], Seat, list[str]] | int:
+) -> tuple[list[Seat], Seat, list[str], dict[str, str], str] | int:
     """Pre-flight steps 1–2: repository, roster, cap, prompts, isolation, deny rules.
 
+    The prompt files and the brief are read here, once each; the run composes every seat's
+    prompt from the returned texts.
+
     Returns:
-        ``(proposer seats, judge seat, deny rules)``, or the exit code to stop with
-        (nothing written).
+        ``(proposer seats, judge seat, deny rules, prompt texts by stem, brief text)``, or the
+        exit code to stop with (nothing written).
     """
     problem: str | None = None
+    prompts: dict[str, str] = {}
+    brief_text = ""
     planned = (2 * len(proposers) if critique else len(proposers)) + 1
     if not (project / ".git").is_dir():
         problem = f"{project} is not a repository — run from the project root."
@@ -1594,9 +1650,8 @@ def preflight(
         problem = f"roster needs {planned} calls, over --max-calls {max_calls}"
     if problem is None:
         try:
-            for name in (*PHASES, role):
-                read_prompt_file(name)
-            brief.read_text(encoding="utf-8")
+            prompts = {name: read_prompt_file(name) for name in (*PHASES, role)}
+            brief_text = brief.read_text(encoding="utf-8")
         except OSError as exc:
             problem = f"cannot read a prompt or the brief: {exc}"
     seats = [Seat(v, m, label) for (v, m), label in zip(proposers, ascii_uppercase, strict=False)]
@@ -1620,7 +1675,7 @@ def preflight(
     if problem is not None:
         print(safe_text(problem), file=sys.stderr)
         return EXIT_BAD_ARGUMENTS
-    return seats, judge_seat, deny
+    return seats, judge_seat, deny, prompts, brief_text
 
 
 def phase_runner(
@@ -1696,14 +1751,10 @@ def run_debate(
     checked = preflight(role, brief, proposers, judge, max_calls, critique, dry_run, project)
     if isinstance(checked, int):
         return checked
-    seats, judge_seat, deny = checked
+    seats, judge_seat, deny, prompts, brief_text = checked
     seat_dir = Path(f"{out}{SEAT_DIR_SUFFIX}")
     if dry_run:
-        try:
-            print_plan(role, seats, judge_seat, brief, seat_dir, deny, critique)
-        except OSError as exc:
-            print(safe_text(f"cannot read a prompt or the brief: {exc}"), file=sys.stderr)
-            return EXIT_BAD_ARGUMENTS
+        print_plan(role, seats, judge_seat, prompts, brief_text, seat_dir, deny, critique)
         return 0
     try:
         probe_out(out, seat_dir)
@@ -1727,17 +1778,10 @@ def run_debate(
 
     stop = threading.Event()
     call = phase_runner(role, results, seat_dir, exes, deny, timeout, taskkill, project, stop)
-    outcome = run_phases(call, role, brief, seats, judge_seat, results, seat_dir, stop, critique)
+    outcome = run_phases(
+        call, role, prompts, brief_text, seats, judge_seat, results, seat_dir, stop, critique
+    )
     return finish_report(out, role, all_seats, results, max_calls, seat_dir, outcome)
-
-
-def echo_report(out: Path) -> None:
-    """Print the report's head — header lines and the first lines of the answer."""
-    try:
-        lines = out.read_text(encoding="utf-8").splitlines()
-    except OSError:
-        return
-    print("\n".join(lines[:ECHO_LINES]))
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:

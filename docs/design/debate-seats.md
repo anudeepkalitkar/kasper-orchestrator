@@ -103,13 +103,13 @@ default_proposers() -> list[tuple[str, str]]        # the constants below
 resolve_executables(vendors: set[str]) -> dict[str, Path]      # shutil.which per vendor; a miss is reported by the caller as exit 3
 vendor_ready(vendor: str, exe: Path, taskkill: Path | None = None) -> bool   # codex: `<exe> login status`; claude: `<exe> auth status`; agy: `<exe> usage`; past READINESS_TIMEOUT_SECONDS raises TimeoutExpired (group killed first); unlaunchable raises OSError
 load_deny_rules(home: Path, project: Path) -> list[str]        # permissions.deny from both settings.json files, verbatim; empty → caller exits 2
-build_prompt(phase, role, brief: Path, proposals: dict[str, str], critiques: dict[str, str], own: str | None) -> str
+build_prompt(phase, role, prompts: Mapping[str, str], brief: str, proposals: dict[str, str], critiques: dict[str, str], own: str | None) -> str
 claude_argv(exe: Path, seat: Seat, role: Role, out: Path, deny: Sequence[str] = ()) -> list[str]   # `out` unused
 codex_argv(exe: Path, seat: Seat, role: Role, out: Path, deny: Sequence[str] = ()) -> list[str]    # `role`, `deny` unused
 agy_argv(exe: Path, seat: Seat, role: Role, out: Path, deny: Sequence[str] = ()) -> list[str]      # `role`, `out` unused; Read denies via agy_read_denies (task 029)
 agy_read_denies(deny: Sequence[str], home: Path) -> list[str]     # Claude Read(...) → read_file(...), literal + resolved; untranslatable → ValueError
 agy_stdin(prompt: str) -> str                       # the prompt as one stream-json user line
-extract_agy_response(log: Path, out: Path) -> str | None   # last agent_response of the result's conversation → out; else the reason there is none
+extract_gemini_response(log: Path) -> (text, None) | (None, problem)   # reads the transcript once; last agent_response of the result's conversation, else the reason there is none; writes nothing
 VENDOR_ARGV: dict[str, Callable[[Path, Seat, Role, Path, Sequence[str]], list[str]]]   # the vendor seam: one argv signature for every vendor
 validate_output(text: str, phase: Phase, role: Role, others: Sequence[str] = ()) -> str | None   # None when valid, else the first offending heading; `others` (critique only): labels needing a `### Seat <L>` line
 run_call(argv, prompt, out, log, timeout: int, writes_out: bool, validate: Callable[[str], str | None], taskkill: Path | None = None, *, extract=None, timeout_exit: int | None = None) -> CallResult   # one headless call; prompt on stdin; process group; distinct outcomes
@@ -141,7 +141,14 @@ would disable every debate with a Claude seat), `REQUIRED_SECTIONS` (§Validatio
 exit code, `REASON:`, body) and `PhaseCall` (one phase's runner, built by `phase_runner`). Beside
 the list sit small private helpers: `launch`, `kill_group`, `read_prompt_file`, `section_bodies`,
 `classify_output`, `seat_detail`, `failure_body`, `failed`, `probe_out`, `print_plan`,
-`readiness_failure`, `echo_report`.
+`readiness_failure`, `classify_text`, `ok_texts`, `answer_text`, `outcome_label`.
+
+**Single read.** Every file a run reads (the agy transcript, each seat's output, the brief, the prompt
+files) is read exactly once and the result carried forward as a value (`codex_seat.read_once`); the
+validated seat text travels as `CallResult.text`. `answer_text(result)` is the one definition of
+"answered": an `ok` result without text is no answer, for every count, header, exit code and
+next-phase input, and `outcome_label` shows it as `ok without text` in `SEATS:`, `## Seats` and the
+judge's `REASON:`. A seat output changed on disk after it passed classification is not re-read.
 
 ## Data and flows
 
@@ -246,7 +253,7 @@ block the debate. As built the signature is `run_call(argv, prompt, out, log, ti
 writes_out, validate, taskkill=None, *, extract=None, timeout_exit=None)`: `validate` is the
 seat's `validate_output` bound to its phase, role, and `others`, so `invalid` is decided inside the
 call, and `taskkill` is the Windows `taskkill` resolved once before the first call. `extract` (an `agy`
-seat's `extract_agy_response`) runs after exit 0 and turns a missing answer into `empty` with
+seat's `extract_gemini_response`, `(log) -> (text, None) | (None, problem)`) runs after exit 0 and turns a missing answer into `empty` with
 its reason; `timeout_exit` is a vendor exit code meaning its own deadline passed (`agy`'s 3).
 
 **Fresh output per call.** Immediately before each call the script deletes that call's `<out>` and
@@ -374,7 +381,7 @@ pre-flight step 3; if writing the report itself raises `OSError` mid-run, the er
 |---|---|---|
 | 0 | complete | every seat `ok`, judge `ok` |
 | 1 | degraded | quorum met, judge `ok`, at least one proposer not `ok` in some phase — `## Seats` says which and why |
-| 2 | — (no report) or failed | bad arguments: unknown vendor, roster over `--max-calls`, `architect` with a `codex` judge, any `agy` judge, an `agy` seat whose model is not `gemini-*`, a `Read` deny `agy` cannot express or a malformed deny list (task 029), unreadable prompt/brief, cwd not a repository, `--out` unwritable, isolation not configured, no `permissions.deny` rule to pass; or a seat file unreadable mid-run, or rewritten with bytes that are not UTF-8 after it was classified (`failed` report, `REASON: seat file error: …`); or a report write failed mid-run |
+| 2 | — (no report) or failed | bad arguments: unknown vendor, roster over `--max-calls`, `architect` with a `codex` judge, any `agy` judge, an `agy` seat whose model is not `gemini-*`, a `Read` deny `agy` cannot express or a malformed deny list (task 029), unreadable prompt/brief, cwd not a repository, `--out` unwritable, isolation not configured, no `permissions.deny` rule to pass; or a seat file could not be written mid-run (`failed` report, `REASON: seat file error: …`); or a report write failed mid-run |
 | 3 | failed | a vendor unusable: not on PATH, readiness non-zero or past its 30 s deadline, or the CLI not launchable (report written, `REASON: vendor <name> not resolved / not signed in / readiness timed out after 30s / not launchable: <error>`); **or** the hook canary tripped after a Claude call (report written, `REASON: claude seat executed hooks — isolation broken`) |
 | 4 | failed | the judge call timed out and its process group was killed — proposals and critiques stay on disk |
 | 5 | failed | quorum not met after propose (`REASON: <n> valid proposals from <m> vendors`), or the judge outcome was `empty`, `invalid` (`REASON: judge output missing <heading>`) or `failed` |

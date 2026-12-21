@@ -233,11 +233,11 @@ def test_real_run_call_with_fake_child(
 
 @pytest.mark.parametrize(
     "failure,expected",
-    [("stat", 3), ("read", 3), ("exit", 3), ("timeout", 4),
-     ("model", 3), ("step", 5), ("write", 3), ("no_verdict", 5), ("invalid_utf8", 5)],
+    [("stat", 0), ("read", 0), ("exit", 3), ("timeout", 4),
+     ("model", 3), ("step", 5), ("write", 3), ("no_verdict", 5), ("invalid_utf8", 0)],
 )
 @pytest.mark.parametrize("removal_denied", [False, True])
-def test_real_classification_discards_rejected_report(
+def test_real_classification_uses_text_and_discards_rejected_report(
     codex_seat: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     failure: str, expected: int, removal_denied: bool,
 ) -> None:
@@ -292,9 +292,18 @@ def test_real_classification_discards_rejected_report(
         patch.setattr(Path, "read_text", failing_read)
         patch.setattr(Path, "unlink", failing_unlink)
         patch.setattr(Path, "write_text", failing_write)
-        code, reason, _ = codex_seat.run_agy(
+        code, reason, report = codex_seat.run_agy(
             "reviewer", tmp_path, out, "payload", ["Read"], "gemini-4-neon-high", 7
         )
+    if expected == 0:
+        assert code == 0
+        assert report == "REVIEW: approve"
+        assert reason == ""
+        assert out.read_bytes() == (
+            b"\xff" if failure == "invalid_utf8" else b"REVIEW: approve"
+        )
+        return
+    assert report is None
     assert code == (3 if removal_denied else expected)
     assert codex_seat.merge_exits(0, code) != 0
     if removal_denied:

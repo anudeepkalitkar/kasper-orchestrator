@@ -2,6 +2,7 @@
 
 import argparse
 import io
+import re
 import signal
 import subprocess
 import sys
@@ -107,7 +108,9 @@ def test_prompt_order_and_anonymity(
 ) -> None:
     """Phase, role, brief, sorted anonymous proposals, then critiques are ordered."""
     text = debate.build_prompt(
-        phase, "architect", Path("brief.md"), {"B": "Second", "A": "First"}, {"B": "Review"}, "A"
+        phase, "architect",
+        {name: f"Contract {name}" for name in ("propose", "critique", "judge", "architect")},
+        "Task brief", {"B": "Second", "A": "First"}, {"B": "Review"}, "A"
     )
     expected = [f"Contract {phase}", "Contract architect", "Task brief"]
     if phase != "propose":
@@ -327,7 +330,10 @@ def test_orchestration_filters_inputs_and_writes_exact_headers(
         if fault.startswith("judge_") and phase == "judge":
             outcome = fault.removeprefix("judge_")
         debate_files[out] = answer(phase) + f"\nUNIQUE-{stem}\n"
-        return debate.CallResult(outcome, "missing `## Answer`" if outcome == "invalid" else "3s")
+        return debate.CallResult(
+            outcome, "missing `## Answer`" if outcome == "invalid" else "3s",
+            debate_files[out] if outcome == "ok" else None,
+        )
 
     monkeypatch.setattr(debate, "run_call", run)
     extra = ["--no-critique"] if fault == "no_critique" else []
@@ -737,3 +743,205 @@ def test_unreadable_answers_do_not_enter_debate_evidence(
         assert all(stem != "critique-D" for stem, _ in seen)
     if fault == "quorum":
         assert all(stem.startswith("propose-") for stem, _ in seen)
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+@pytest.mark.parametrize("size", [2, 4, 8])
+def test_run_reads_inputs_once(
+    debate: ModuleType, debate_files: dict[Path, str], monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str], dry_run: bool, size: int,
+) -> None:
+    """Read each input once across all phases and echo the report without reading it."""
+    reads: dict[Path, int] = {}
+    read = Path.read_text
+    seen: list[str] = []
+
+    def counted(path: Path, encoding: str = "utf-8", errors: str = "strict") -> str:
+        reads[path] = reads.get(path, 0) + 1
+        text = read(path, encoding=encoding, errors=errors)
+        debate_files[path] = "Changed after first read"
+        return text
+
+    def run(*args: object, **kwargs: object) -> object:
+        prompt, out, validate = args[1], args[2], args[6]
+        assert isinstance(prompt, str) and isinstance(out, Path) and callable(validate)
+        seen.append(prompt)
+        phase = out.stem.split("-")[0]
+        debate_files[out] = answer(phase, labels="".join(chr(65 + index) for index in range(size)))
+        return debate.classify_output(out, 100.0, validate)
+
+    monkeypatch.setattr(Path, "read_text", counted)
+    monkeypatch.setattr(debate, "vendor_ready", Mock(return_value=True))
+    monkeypatch.setattr(debate, "run_call", run)
+    roster = [("codex", "m"), *[("claude", "m")] * (size - 1)]
+    assert debate.run_debate(
+        "architect", Path("brief.md"), Path("report.md"), roster,
+        ("claude", "judge"), 2 * size + 1, 7, dry_run,
+    ) == 0
+    for path in [
+        Path("brief.md"),
+        *[debate.PROMPT_DIR / f"{name}.md"
+          for name in ("propose", "critique", "judge", "architect")],
+    ]:
+        assert reads[path] == 1
+    assert all(count == 1 for count in reads.values())
+    assert Path("report.md") not in reads
+    output = capsys.readouterr().out
+    if dry_run:
+        assert not seen
+        assert "Task brief" in output
+        assert "Changed after first read" not in output
+    else:
+        assert len(seen) == 2 * size + 1
+        for prompt in seen:
+            assert "Task brief" in prompt and "Contract architect" in prompt
+            assert "Changed after first read" not in prompt
+        for stem in [
+            *[f"{phase}-{chr(65 + index)}"
+              for phase in ("propose", "critique") for index in range(size)],
+            "judge",
+        ]:
+            assert reads[Path(f"report.md.d/{stem}.md")] == 1
+        report = debate_files[Path("report.md")]
+        assert report.startswith("DEBATE: complete\n")
+        assert answer("judge") in report
+        assert output == "\n".join(report.splitlines()[:debate.ECHO_LINES]) + "\n"
+
+
+@pytest.mark.parametrize(
+    "phase,code,status", [("propose", 5, "failed"), ("critique", 1, "degraded"),
+                          ("judge", 5, "failed")],
+)
+def test_ok_without_text_cannot_complete_debate(
+    debate: ModuleType, debate_files: dict[Path, str], monkeypatch: pytest.MonkeyPatch,
+    phase: str, code: int, status: str,
+) -> None:
+    """Missing carried text cannot certify a complete debate in any phase."""
+    monkeypatch.setattr(debate, "vendor_ready", Mock(return_value=True))
+
+    def run(*args: object, **kwargs: object) -> object:
+        out = args[2]
+        assert isinstance(out, Path)
+        current = out.stem.split("-")[0]
+        debate_files[out] = answer(current)
+        return debate.CallResult("ok", "3s", None if current == phase else answer(current))
+
+    monkeypatch.setattr(debate, "run_call", run)
+    assert debate.main(ARGS) == code
+    report = debate_files[Path("report.md")]
+    assert report.startswith(f"DEBATE: {status}\n")
+    header = report.split("\n\n", 1)[0]
+    seats = report.split("\n## Seats\n", 1)[1]
+    assert re.search(rf"\b{phase}\b[^\n·]*\bok\b(?! without text)", header + "\n" + seats) is None
+    if phase == "propose":
+        assert "0 valid proposals" in report
+    elif phase == "critique":
+        assert "SEATS: proposed 4/4 · critiqued 0/4 · judge claude:fable ok" in report
+    else:
+        assert "REASON: judge ok without text: 3s" in report
+
+
+def test_ok_texts_excludes_missing_and_rejected_answers(debate: ModuleType) -> None:
+    """Only classified ok results carrying text are usable by subsequent phases."""
+    assert debate.ok_texts({
+        "A": debate.CallResult("ok", "3s"),
+        "B": debate.CallResult("ok", "3s", "Validated"),
+        "C": debate.CallResult("invalid", "missing heading", "Rejected"),
+    }) == {"B": "Validated"}
+
+
+@pytest.mark.parametrize(
+    "missing,critique,proposals,critiques,judge_state,code,status,reason",
+    [
+        ((), True, "ABCD", "ABCD", "ok", 0, "complete", None),
+        (("propose-D",), True, "ABC", "ABC", "ok", 1, "degraded", None),
+        (("propose-D",), False, "ABC", "", "ok", 1, "degraded", None),
+        (("propose-B", "propose-D"), True, "AC", "AC", "ok", 1, "degraded", None),
+        (("propose-A", "propose-B"), True, "CD", "", "not run", 5, "failed",
+         "2 valid proposals from 1 vendors"),
+        (("propose-B", "propose-C", "propose-D"), True, "A", "", "not run", 5,
+         "failed", "1 valid proposals from 1 vendors"),
+        (("propose-A", "propose-B", "propose-C", "propose-D"), True, "", "",
+         "not run", 5, "failed", "0 valid proposals from 0 vendors"),
+        (("critique-D",), True, "ABCD", "ABC", "ok", 1, "degraded", None),
+        (("critique-A", "critique-B", "critique-C", "critique-D"), True, "ABCD", "",
+         "ok", 1, "degraded", None),
+        (("judge",), True, "ABCD", "ABCD", "ok without text", 5, "failed",
+         "judge ok without text: 3s"),
+    ],
+)
+def test_textless_answers_agree_across_report_and_downstream_inputs(
+    debate: ModuleType,
+    debate_files: dict[Path, str],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    missing: tuple[str, ...],
+    critique: bool,
+    proposals: str,
+    critiques: str,
+    judge_state: str,
+    code: int,
+    status: str,
+    reason: str | None,
+) -> None:
+    """Textless calls cannot inflate counts, certify seats, or supply downstream evidence."""
+    monkeypatch.setattr(debate, "vendor_ready", Mock(return_value=True))
+    seen: dict[str, str] = {}
+    roster = [("codex", "m"), ("agy", "m"), ("claude", "m"), ("claude", "m")]
+
+    def run(*args: object, **kwargs: object) -> object:
+        prompt, out = args[1], args[2]
+        assert isinstance(prompt, str) and isinstance(out, Path)
+        seen[out.stem] = prompt
+        text = answer(out.stem.split("-")[0]) + f"\nEVIDENCE-{out.stem}\n"
+        # Even a valid-looking file cannot replace missing carried text.
+        debate_files[out] = text
+        return debate.CallResult("ok", "3s", None if out.stem in missing else text)
+
+    monkeypatch.setattr(debate, "run_call", run)
+    assert debate.run_debate(
+        "architect", Path("brief.md"), Path("report.md"), roster,
+        ("claude", "judge"), 9, 7, False, critique,
+    ) == code
+    critics = proposals if critique and judge_state != "not run" else ""
+    expected_calls = {f"propose-{label}" for label in "ABCD"}
+    expected_calls.update(f"critique-{label}" for label in critics)
+    if judge_state != "not run":
+        expected_calls.add("judge")
+    assert set(seen) == expected_calls
+    report = debate_files[Path("report.md")]
+    assert report.splitlines()[:4] == [
+        f"DEBATE: {status}",
+        "ROLE: architect",
+        f"SEATS: proposed {len(proposals)}/4 · critiqued {len(critiques)}/4"
+        f" · judge claude:judge {judge_state}",
+        f"CALLS: {len(expected_calls)}/9",
+    ]
+    if reason is not None:
+        assert report.splitlines()[4] == f"REASON: {reason}"
+    else:
+        assert "REASON:" not in report
+    seat_lines = []
+    for label, (vendor, model) in zip("ABCD", roster, strict=True):
+        proposal_state = "ok" if label in proposals else "ok without text"
+        critique_state = (
+            "not run" if label not in critics
+            else "ok (3s)" if label in critiques else "ok without text (3s)"
+        )
+        seat_lines.append(
+            f"- {label} {vendor}:{model} — propose {proposal_state} (3s)"
+            f" · critique {critique_state}"
+        )
+    judge_detail = judge_state + (" (3s)" if judge_state != "not run" else "")
+    seat_lines.append(f"- judge claude:judge — {judge_detail}")
+    assert report.split("\n## Seats\n", 1)[1].splitlines() == seat_lines
+    for stem, prompt in seen.items():
+        for label in "ABCD":
+            assert (f"EVIDENCE-propose-{label}" in prompt) is (
+                not stem.startswith("propose-") and label in proposals
+            )
+            assert (f"EVIDENCE-critique-{label}" in prompt) is (
+                stem == "judge" and label in critiques
+            )
+    assert ("EVIDENCE-judge" in report) is (judge_state == "ok")
+    assert capsys.readouterr().out == "\n".join(report.splitlines()[:debate.ECHO_LINES]) + "\n"

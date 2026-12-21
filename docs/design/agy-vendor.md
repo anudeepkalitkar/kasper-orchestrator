@@ -78,8 +78,8 @@ The findings that rule out a confined seat, each with its evidence (session scra
   `{"event": "user", "message": {"content": <prompt>}}` (`agy_stdin`), written to `<out>.prompt`
   and fed from that file like every other seat. `agy` reads stdin only with
   `--input-format stream-json` (`029-spike.md`, C11).
-- stdout and stderr both go to `<out>.log`. After exit 0, `extract_agy_response` reads the whole
-  transcript (undecodable bytes kept via `surrogateescape`) and hands it to `agy_seat_text`, the
+- stdout and stderr both go to `<out>.log`. After exit 0, `extract_gemini_response` reads the whole
+  transcript once (undecodable bytes kept via `surrogateescape`) and hands it to `agy_seat_text`, the
   one boundary for untrusted `agy` output, which never raises: it returns the text or the reason
   there is none. A line that is not UTF-8, not JSON, nested too deep or not an object is skipped.
   The text is the highest-`step_index` `agent_response` step of the result's own

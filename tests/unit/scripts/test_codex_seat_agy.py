@@ -97,7 +97,9 @@ def test_debate_extractor_rejects_invalid_run(
             }
         )
     debate_files[Path("log")] = raw
-    assert debate.RESPONSE_EXTRACTORS["agy"](Path("log"), Path("out"))
+    text, problem = debate.RESPONSE_EXTRACTORS["agy"](Path("log"))
+    assert text is None
+    assert isinstance(problem, str) and problem
     assert Path("out") not in debate_files
 
 
@@ -111,13 +113,13 @@ def agy_call(
     def finish(*args: object, **kwargs: object) -> object:
         extract, validate = kwargs["extract"], args[6]
         assert callable(extract) and callable(validate)
-        report = debate_files.get(Path("out"))
-        extract(Path("out.log"), Path("out"))
-        if report is not None:
-            debate_files[Path("out")] = report
+        text, problem = extract(Path("out.log"))
         if call.return_value.outcome != "ok":
             return call.return_value
-        return codex_seat.debate.classify_output(Path("out"), 100.0, validate)
+        if text is None:
+            return codex_seat.debate.CallResult("empty", problem)
+        debate_files[Path("out")] = text
+        return codex_seat.debate.classify_text(text, 100.0, validate)
 
     call.side_effect = finish
     monkeypatch.setattr(codex_seat.debate, "run_call", call)
@@ -155,14 +157,14 @@ def test_stdin_byte_cap(codex_seat: ModuleType, agy_call: Mock, extra: int) -> N
         ("timeout", "", "", "reviewer", 4),
         ("empty", "", "", "reviewer", 3),
         ("empty", agy_events("answer"), "", "reviewer", 5),
-        ("ok", agy_events("answer"), "REVIEW: changes", "reviewer", 1),
-        ("ok", agy_events("answer"), "REVIEW: approve", "reviewer", 0),
-        ("ok", agy_events("answer"), "No verdict", "reviewer", 5),
-        ("ok", agy_events("answer"), "", "arch-reviewer", 5),
-        ("ok", agy_events("answer"), "Findings", "arch-reviewer", 0),
+        ("ok", agy_events("REVIEW: changes"), "REVIEW: changes", "reviewer", 1),
+        ("ok", agy_events("REVIEW: approve"), "REVIEW: approve", "reviewer", 0),
+        ("ok", agy_events("No verdict"), "No verdict", "reviewer", 5),
+        ("ok", agy_events(""), "", "arch-reviewer", 5),
+        ("ok", agy_events("Findings"), "Findings", "arch-reviewer", 0),
         (
             "ok",
-            agy_events("answer").replace("gemini-4-neon-high", "claude-sonnet"),
+            agy_events("REVIEW: approve").replace("gemini-4-neon-high", "claude-sonnet"),
             "REVIEW: approve",
             "reviewer",
             3,
@@ -207,7 +209,7 @@ def test_rejected_report_removed(
 ) -> None:
     """A seemingly approving answer is removed when model or step evidence rejects it."""
     if bad == "model":
-        debate_files[Path("out.log")] = agy_events("answer").replace(
+        debate_files[Path("out.log")] = agy_events("REVIEW: approve").replace(
             "gemini-4-neon-high", "gemini-pro-orchestrator"
         )
     else:
@@ -231,7 +233,7 @@ def test_rejected_report_removal_oserror_is_three(
 ) -> None:
     """Failed cleanup blocks even when the rejected tool step would otherwise be retryable."""
     if bad == "model":
-        debate_files[Path("out.log")] = agy_events("answer").replace(
+        debate_files[Path("out.log")] = agy_events("REVIEW: approve").replace(
             "gemini-4-neon-high", "gemini-pro-orchestrator"
         )
     else:
@@ -251,14 +253,14 @@ def test_rejected_report_removal_oserror_is_three(
 
 @pytest.mark.parametrize("seat", ["reviewer", "arch-reviewer"])
 @pytest.mark.parametrize("failure", ["oserror", "invalid_utf8"])
-def test_report_read_failure_classification(
+def test_agy_report_is_never_read(
     codex_seat: ModuleType,
     agy_call: Mock,
     monkeypatch: pytest.MonkeyPatch,
     seat: str,
     failure: str,
 ) -> None:
-    """Report I/O errors block with three; undecodable content remains no verdict, five."""
+    """The returned verdict survives an unreadable on-disk record in either review role."""
     read = Path.read_text
 
     def read_report(path: Path, encoding: str = "utf-8", errors: str = "strict") -> str:
@@ -269,7 +271,7 @@ def test_report_read_failure_classification(
         return read(path, encoding=encoding, errors=errors)
 
     monkeypatch.setattr(Path, "read_text", read_report)
-    assert run_agy(codex_seat, seat=seat) == (3 if failure == "oserror" else 5)
+    assert run_agy(codex_seat, seat=seat) == 0
     agy_call.assert_called_once()
 
 
@@ -284,7 +286,7 @@ def test_readable_report_without_first_line_verdict_is_five(
     report: str,
 ) -> None:
     """Readable content needs the exact first-line contract to count as a verdict."""
-    debate_files[Path("out")] = report
+    debate_files[Path("out.log")] = agy_events(report)
     assert run_agy(codex_seat) == 5
     agy_call.assert_called_once()
 
@@ -607,11 +609,11 @@ def executing_review(
     [
         ("review.md", "once", "both", 3, 0, 3),
         ("review.agy.md.log", "once", "both", 0, 3, 3),
-        ("review.agy.md", "once", "both", 0, 3, 3),
+        ("review.agy.md", "once", "both", 0, 0, 0),
         ("review.md", "once", "codex", 5, 0, 5),
         ("review.md", "decode", "codex", 5, 0, 5),
         ("review.md", "decode", "both", 3, 0, 3),
-        ("review.agy.md", "decode", "both", 0, 5, 5),
+        ("review.agy.md", "decode", "both", 0, 0, 0),
         ("review.md", "none", "both", 0, 0, 0),
     ],
 )
@@ -638,10 +640,10 @@ def test_single_read_preserves_original_failure(
         "reviewer", Path("brief.md"), Path("review.md"), 7, False,
         vendor=vendor, diff_base="master" if vendor == "both" else None,
     ) == expected
-    assert reads[Path(target)] == 1
+    assert reads.get(Path(target), 0) == (0 if target == "review.agy.md" else 1)
     assert all(count == 1 for count in reads.values())
     output = capsys.readouterr()
-    if failure == "once":
+    if failure == "once" and target != "review.agy.md":
         assert "first read denied" in output.err
     if vendor == "both":
         assert output.out.splitlines()[-1] == (
@@ -650,7 +652,5 @@ def test_single_read_preserves_original_failure(
         assert (Path("review.agy.md") in debate_files) == (agy == 0)
         assert reads[Path("review.md")] == 1
         assert reads[Path("review.agy.md.log")] == 1
-        assert reads.get(Path("review.agy.md"), 0) == (
-            0 if target == "review.agy.md.log" else 1
-        )
+        assert reads.get(Path("review.agy.md"), 0) == 0
     assert "Traceback" not in output.err

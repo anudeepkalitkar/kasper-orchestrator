@@ -19,14 +19,14 @@ def headings(phase: str, role: str) -> list[str]:
     return result
 
 
-def answer(phase: str, role: str = "architect") -> str:
-    """Return a complete Unicode answer, including all four possible critic targets."""
+def answer(phase: str, role: str = "architect", labels: str = "ABCD") -> str:
+    """Return a complete Unicode answer covering the supplied critic target labels."""
     return (
         "\n\n".join(
             heading
             + "\n"
             + (
-                "\n".join(f"### Seat {label}\nEvidence café" for label in "ABCD")
+                "\n".join(f"### Seat {label}\nEvidence café" for label in labels)
                 if heading == "## Critique"
                 else "Evidence café"
             )

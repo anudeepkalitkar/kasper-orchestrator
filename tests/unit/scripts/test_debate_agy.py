@@ -126,11 +126,12 @@ def test_final_response_only(
     """Only the final response in the result conversation can certify a seat."""
     log, out = Path("log"), Path("out")
     debate_files[log] = agy_events(text, denied=denied, result=result)
-    actual = debate.extract_agy_response(log, out)
+    extracted, actual = debate.extract_gemini_response(log)
     if problem is None:
         assert actual is None
-        assert debate_files[out] == text
+        assert extracted == text
     else:
+        assert extracted is None
         assert problem in actual
         assert out not in debate_files
 
@@ -245,7 +246,8 @@ def test_malformed_agy_field_invalidates_seat(
         payload[field] = value
     log, out = Path("malformed.log"), Path("answer")
     debate_files[log] = "\n".join(json.dumps(event) for event in events)
-    reason = debate.extract_agy_response(log, out)
+    extracted, reason = debate.extract_gemini_response(log)
+    assert extracted is None
     assert isinstance(reason, str) and reason
     assert out not in debate_files
 
@@ -272,10 +274,9 @@ def test_optional_agy_fields_preserve_full_response(
     events.insert(-1, {"event": "step_update", "step_update": done})
     if omit_denied:
         events[-1]["result"].pop("denied_actions")
-    log, out = Path("log"), Path("answer")
+    log = Path("log")
     debate_files[log] = "\n".join(json.dumps(event) for event in events)
-    assert debate.extract_agy_response(log, out) is None
-    assert debate_files[out] == text
+    assert debate.extract_gemini_response(log) == (text, None)
 
 
 @pytest.mark.parametrize("section", ["step_update", "result"])
@@ -286,7 +287,9 @@ def test_malformed_agy_payload_invalidates_seat(
     """A malformed payload invalidates even a stream containing a valid answer."""
     log, out = Path("log"), Path("answer")
     debate_files[log] = json.dumps({"event": section, section: value}) + "\n" + agy_events("ok")
-    assert debate.extract_agy_response(log, out)
+    extracted, reason = debate.extract_gemini_response(log)
+    assert extracted is None
+    assert isinstance(reason, str) and reason
     assert out not in debate_files
 
 
@@ -298,7 +301,7 @@ def test_malformed_agy_event_type_cannot_supply_result(
     events = debate.agy_events(agy_events("answer"))
     events[-1]["event"] = value
     debate_files[Path("log")] = "\n".join(json.dumps(event) for event in events)
-    assert debate.extract_agy_response(Path("log"), Path("answer")) == "no result event"
+    assert debate.extract_gemini_response(Path("log")) == (None, "no result event")
     assert Path("answer") not in debate_files
 
 
@@ -310,11 +313,12 @@ def test_agy_never_borrows_another_conversations_answer(
     events = debate.agy_events(agy_events("correct"))
     events[-1]["result"]["conversation_id"] = conversation
     debate_files[Path("log")] = "\n".join(json.dumps(event) for event in events)
-    reason = debate.extract_agy_response(Path("log"), Path("answer"))
+    extracted, reason = debate.extract_gemini_response(Path("log"))
     if conversation == "other":
         assert reason is None
-        assert debate_files[Path("answer")] == "Unrelated response"
+        assert extracted == "Unrelated response"
     else:
+        assert extracted is None
         assert reason == "empty final message"
         assert Path("answer") not in debate_files
 
@@ -339,8 +343,7 @@ def test_agy_junk_lines_preserve_valid_surrounding_stream(
     """Invalid encoding, JSON, nesting and nonobjects are discarded line by line."""
     lines = agy_events("final answer").splitlines()
     debate_files[Path("log")] = ("\n" + junk + "\n").join(lines)
-    assert debate.extract_agy_response(Path("log"), Path("answer")) is None
-    assert debate_files[Path("answer")] == "final answer"
+    assert debate.extract_gemini_response(Path("log")) == ("final answer", None)
 
 
 @pytest.mark.parametrize(
@@ -511,3 +514,41 @@ def test_hostile_agy_status_returns_safe_invalid_reason(debate: ModuleType, stat
     assert len(reason.splitlines()) == 1
     assert reason.isprintable()
     reason.encode("utf-8", errors="strict")
+
+
+@pytest.mark.parametrize("fails_once", [False, True])
+def test_transcript_is_read_once_through_run_call(
+    debate: ModuleType, debate_files: dict[Path, str], monkeypatch: pytest.MonkeyPatch,
+    fails_once: bool,
+) -> None:
+    """Carry one transcript read through extraction and classification, including failure."""
+    log, out = Path("transcript.log"), Path("answer.md")
+    reads: dict[Path, int] = {}
+    read = Path.read_text
+
+    def counted(path: Path, encoding: str = "utf-8", errors: str = "strict") -> str:
+        reads[path] = reads.get(path, 0) + 1
+        if path == log and fails_once and reads[path] == 1:
+            raise PermissionError("first read denied")
+        return read(path, encoding=encoding, errors=errors)
+
+    def launch(*args: object, **kwargs: object) -> Mock:
+        debate_files[log] = agy_events("Original answer")
+        return Mock(wait=Mock(return_value=0))
+
+    monkeypatch.setattr(Path, "read_text", counted)
+    monkeypatch.setattr(debate.codex_seat, "launch", launch)
+    result = debate.run_call(
+        ["/fake/agy"], "prompt", out, log, 7, True, lambda text: None,
+        extract=debate.RESPONSE_EXTRACTORS["agy"],
+    )
+    assert reads == {log: 1}
+    if fails_once:
+        assert result.outcome == "empty"
+        assert result.text is None
+        assert "transcript unreadable: first read denied" in result.detail
+        assert out not in debate_files
+    else:
+        assert result.outcome == "ok"
+        assert result.text == "Original answer"
+        assert debate_files[out] == "Original answer"

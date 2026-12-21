@@ -322,14 +322,20 @@ def test_invalid_utf8_vendor_outputs_degrade_with_report(
     assert "## Answer" in report
 
 
+@pytest.mark.parametrize("replacement", [b"\xff", b"Rewritten answer"])
 @pytest.mark.parametrize("stem", ["propose-A", "critique-A", "judge"])
-def test_undecodable_seat_after_classification_writes_failed_report(
+def test_changed_seat_after_classification_preserves_report(
     debate: ModuleType,
     debate_project: Path,
     monkeypatch: pytest.MonkeyPatch,
     stem: str,
+    replacement: bytes,
 ) -> None:
-    """A deterministic post-classification rewrite is caught in every phase's reread."""
+    """Every phase keeps its validated answer even if its file changes afterwards."""
+    # Keep elapsed-time details identical so the entire report can be compared.
+    monkeypatch.setattr(debate.time, "time", lambda: 100.0)
+    assert debate.main(ARGS) == 0
+    baseline = (debate_project / "report.md").read_text(encoding="utf-8")
     classify = debate.classify_output
     corrupted: list[Path] = []
 
@@ -339,17 +345,17 @@ def test_undecodable_seat_after_classification_writes_failed_report(
         result = classify(out, started, validate)
         if out.stem == stem:
             assert result.outcome == "ok"
-            out.write_bytes(b"\xff")
+            out.write_bytes(replacement)
             corrupted.append(out)
         return result
 
     monkeypatch.setattr(debate, "classify_output", classify_then_corrupt)
-    assert debate.main(ARGS) == 2
+    assert debate.main(ARGS) == 0
     assert len(corrupted) == 1
+    assert corrupted[0].read_bytes() == replacement
     report = (debate_project / "report.md").read_text(encoding="utf-8")
-    assert report.startswith("DEBATE: failed\n")
-    assert "REASON: seat file error:" in report
-    assert "can't decode byte" in report
+    assert report.startswith("DEBATE: complete\n")
+    assert report == baseline
 
 
 @pytest.mark.parametrize("vendor", ["agy", "codex", "claude"])

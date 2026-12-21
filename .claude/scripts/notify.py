@@ -226,13 +226,16 @@ def _click_args(
         which: PATH lookup, normally ``shutil.which``.
 
     Returns:
-        ``-execute`` running ``code <root>`` when the host is stable VS Code and ``code``
-        resolves; else ``-activate <bundle id>`` when the host reports a well-formed one
-        (``_BUNDLE_ID_PATTERN``); else nothing.
+        ``-execute`` running ``code <root>`` when the host is stable VS Code, ``root`` is
+        absolute and ``code`` resolves; else ``-activate <bundle id>`` when the host reports
+        a well-formed one (``_BUNDLE_ID_PATTERN``); else nothing.
     """
     raw_bundle = env.get("__CFBundleIdentifier")
     # Compared raw: a present but malformed id is some other host, never stable VS Code.
-    if env.get("TERM_PROGRAM") == "vscode" and raw_bundle in (None, _VSCODE_BUNDLE_ID):
+    # Only an absolute root reaches ``code``: it starts with ``/``, so ``code`` cannot read
+    # it as an option, and it names the same folder from the click shell's own cwd.
+    stable_vscode = raw_bundle in (None, _VSCODE_BUNDLE_ID) and root.is_absolute()
+    if env.get("TERM_PROGRAM") == "vscode" and stable_vscode:
         code = which("code")
         if code is not None:
             # -execute is a shell string run by /bin/sh: every piece is shlex-quoted, and
@@ -270,7 +273,8 @@ def popup_commands(
         can be mistaken for a flag or a plist value; osascript gets it as argv data.
     """
     kind = STOP_EVENT if event == STOP_EVENT else NOTIFICATION_EVENT
-    title = f"{_POPUP_TITLE_PREFIX}{root.name}"
+    # ``/`` has no folder name; show the path itself rather than an empty repo name.
+    title = f"{_POPUP_TITLE_PREFIX}{root.name or root}"
     subtitle = _POPUP_SUBTITLES[kind]
     body = message.strip() if isinstance(message, str) and message.strip() else _POPUP_BODIES[kind]
     script = [arg for line in _OSASCRIPT_SOURCE for arg in ("-e", line)]
@@ -311,6 +315,10 @@ def _post(argv: list[str], stdin_text: str | None) -> bool:
         )
     except (OSError, subprocess.SubprocessError):
         return False
+    except ValueError:
+        # An argv value with a NUL byte (Claude's ``message`` in the osascript argv, say)
+        # is rejected by ``subprocess`` before anything runs: a failed attempt, not a crash.
+        return False
     return done.returncode == 0
 
 
@@ -330,9 +338,10 @@ def popup(event: str, message: object, cwd: object) -> None:
     Returns:
         None. Failure to show a popup is silent by design.
     """
-    for argv, stdin_text in popup_commands(
-        event, message, project_root(cwd), os.environ, shutil.which
-    ):
+    # Absolute once, here: ``$CLAUDE_PROJECT_DIR`` or a non-git ``cwd`` may be relative,
+    # and the title's folder name and the click's target must name the same directory.
+    root = project_root(cwd).absolute()  # cwd-joined only; touches no file
+    for argv, stdin_text in popup_commands(event, message, root, os.environ, shutil.which):
         if _post(argv, stdin_text):
             return
 

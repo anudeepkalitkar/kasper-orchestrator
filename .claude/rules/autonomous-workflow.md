@@ -29,7 +29,9 @@ seat authors the tests and runs the gate, one Codex **reviewer** seat judges the
 `--stack` per stack touched. A red gate or `REVIEW: changes` re-enters the developer, **a round at
 a time, capped (default 3)**, then tester and reviewer run again; the loop and the action per seat
 exit code live in the `/kasper` skill. A design needing judgment before it is built goes to the
-**arch-reviewer** seat. The writer never grades its own work ([[delegation]]).
+**arch-reviewer** seat. Every arch-review, and every review after a re-entry, also runs on
+Antigravity (Gemini); either `REVIEW: changes` means changes. The writer never grades its own
+work ([[delegation]]).
 
 ## 4 · The gate (the one place the recipe is written)
 Run tests **directly** — no Makefile, no CI. **Python:** `ruff check . && mypy . && pytest

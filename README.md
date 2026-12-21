@@ -6,7 +6,8 @@ One Claude Code session that runs your project: you talk to it, it delegates the
 to discipline **subagents** — four developers (Python, TypeScript, Terraform, DevOps),
 triager (plans a task into parallel nodes), architect (designs into `docs/design/` when a task needs it), documentor, git-workflow, researcher — and to three
 verification seats that run on the OpenAI Codex CLI: tester and code-reviewer in a bounded verify loop per task, and
-arch-reviewer on a design before it is built. It keeps the task doc while they work. Claude Code
+arch-reviewer on a design before it is built; every arch-review, and every review after a fix round, also runs on
+Google's Antigravity CLI (`agy`, Gemini only). It keeps the task doc while they work. Claude Code
 is the mechanism; KASPER is a skill, a set of agent definitions, standing rules, and a few hook
 scripts.
 
@@ -85,9 +86,9 @@ home copy — but a project copy alone, with nothing installed at home, runs no 
 It needs nothing but **Python 3.12+** and a logged-in `claude` — on an older interpreter
 `install.py` says so and exits 1. The verification seats additionally need the OpenAI Codex
 CLI (`npm install -g @openai/codex`, then `codex login`); without it the seat stops with exit
-code 3 and tells you to sign in. A debate — run only for a contested design question — also
-needs Google's Antigravity CLI (`agy`) on PATH and signed in; a vendor that is missing or not
-ready stops the debate with exit 3. The Antigravity seat is not sandboxed: see
+code 3 and tells you to sign in. A debate — run only for a contested design question — and a dual review also
+need Google's Antigravity CLI (`agy`) on PATH and signed in; a vendor that is missing or not
+ready stops the debate with exit 3 and a dual review's `agy` half with exit 3. The Antigravity seats are not sandboxed: see
 `.claude/rules/boundaries.md`. On Windows, Git Bash must be installed: Claude Code runs
 the hook commands through it.
 
@@ -112,7 +113,7 @@ directly and delegates real work, one task per agent, reporting back in plain la
 session's context, reports landing in its `reports/`. Permission prompts — including
 ones raised inside an agent — surface right there for you to answer; the ledger decides
 what never needs asking. The one that writes code is never the one that verifies it —
-verification is one loop per task (tester, then reviewer, capped rounds), run on Codex — only `git-workflow` commits, and **merges always wait for your explicit yes**. Tell
+verification is one loop per task (tester, then reviewer, capped rounds), run on Codex, with Antigravity as a second reviewer after a fix round — only `git-workflow` commits, and **merges always wait for your explicit yes**. Tell
 KASPER `/overnight on` (with open items in `tasks/BACKLOG.md`) and it keeps working unattended, parking what it cannot finish and leaving `tasks/morning-<date>.md`; landing stays yours. `/quiet on` (`off` to undo) makes it message you only at milestones, with the state and one next step; the switch is the first line of `tasks/STATUS.md`. Tell
 KASPER to end when you're done: it writes the session's memory and stops. Nothing is
 cleaned up for you — `claude-temp/` accumulates across sessions, and clearing it is

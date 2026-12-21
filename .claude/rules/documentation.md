@@ -58,7 +58,7 @@ add branch/PR/commit links, close with a Review. A repo already tracking `tasks/
 - **PR:** <link or n/a>
 - **Created:** <YYYY-MM-DD>
 - **Rounds:** 0/3
-- **Verify pass:** Codex tester seat, then Codex reviewer seat — a bounded loop at task end
+- **Verify pass:** Codex tester seat, then Codex reviewer seat (plus Antigravity after a re-entry) — a bounded loop at task end
 
 ## Goal
 <what done looks like>

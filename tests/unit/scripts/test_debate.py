@@ -528,7 +528,7 @@ def test_windows_taskkill_is_bounded_and_failure_reaches_call_result(
     monkeypatch.setattr(debate, "sys", SimpleNamespace(platform="win32"))
     process = Mock(pid=123, stdout=Mock())
     process.wait.side_effect = [subprocess.TimeoutExpired("seat", 3), 0]
-    monkeypatch.setattr(debate, "launch", Mock(return_value=process))
+    monkeypatch.setattr(debate.codex_seat, "launch", Mock(return_value=process))
     run = Mock(return_value=Mock(returncode=1 if fault == "nonzero" else 0))
     if fault == "timeout":
         run.side_effect = subprocess.TimeoutExpired("taskkill", 10)
@@ -580,7 +580,7 @@ def test_posix_group_kill_and_wait_are_bounded(
     process.wait.return_value = 0
     if wait_timeout:
         process.wait.side_effect = subprocess.TimeoutExpired("child", 10)
-    detail = debate.kill_and_wait(process, None)
+    detail = debate.codex_seat.kill_and_wait(process, None)
     killpg.assert_called_once_with(123, signal.SIGKILL)
     process.wait.assert_called_once_with(timeout=10)
     process.communicate.assert_not_called()
@@ -601,7 +601,7 @@ def test_call_records_surviving_child_without_another_wait(
         subprocess.TimeoutExpired("seat", 3),
         subprocess.TimeoutExpired("cleanup", 10),
     ]
-    monkeypatch.setattr(debate, "launch", Mock(return_value=process))
+    monkeypatch.setattr(debate.codex_seat, "launch", Mock(return_value=process))
     monkeypatch.setattr(
         sys.modules["codex_seat"], "kill_group", Mock(return_value="taskkill exit 1")
     )
@@ -629,7 +629,7 @@ def test_readiness_surviving_child_is_reported_without_another_wait(
     process = Mock(stdin=None, stdout=None, stderr=None)
     deadline = subprocess.TimeoutExpired("ready", 30)
     process.wait.side_effect = [deadline, subprocess.TimeoutExpired("drain", 10)]
-    monkeypatch.setattr(debate, "launch", Mock(return_value=process))
+    monkeypatch.setattr(debate.codex_seat, "launch", Mock(return_value=process))
     monkeypatch.setattr(sys.modules["codex_seat"], "kill_group", Mock(return_value=None))
     with pytest.raises(subprocess.TimeoutExpired) as caught:
         debate.vendor_ready("codex", Path("/resolved/codex"))
@@ -670,3 +670,70 @@ def test_call_passes_file_handles_to_popen_without_pipes(
     process.wait.assert_called_once_with(timeout=3)
     process.communicate.assert_not_called()
     assert all(handle.closed for handle in handles.values())
+
+
+@pytest.mark.parametrize("operation", ["stat", "read_text"])
+def test_classification_io_failure_is_failed(
+    debate: ModuleType, debate_files: dict[Path, str],
+    monkeypatch: pytest.MonkeyPatch, operation: str,
+) -> None:
+    """Unreadable existing answers cannot masquerade as retryable empty output."""
+    out = Path("answer.md")
+    debate_files[out] = answer("propose")
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, operation, Mock(side_effect=PermissionError("denied")))
+        result = debate.classify_output(out, 100.0, Mock(return_value=None))
+    assert result.outcome == "failed"
+    assert result.detail.startswith("output unreadable:")
+
+
+@pytest.mark.parametrize("state", ["missing", "blank", "stale"])
+def test_unusable_output_without_io_failure_stays_empty(
+    debate: ModuleType, debate_files: dict[Path, str], state: str,
+) -> None:
+    """Absent, whitespace and old answers retain the retryable empty classification."""
+    out = Path("answer.md")
+    if state != "missing":
+        debate_files[out] = " \n" if state == "blank" else answer("propose")
+    result = debate.classify_output(out, 200.0 if state == "stale" else 100.0, Mock())
+    assert result.outcome == "empty"
+
+
+@pytest.mark.parametrize(
+    "fault,code,calls", [("propose-D", 1, 8), ("critique-D", 1, 9),
+                          ("quorum", 5, 4), ("judge", 5, 9)],
+)
+def test_unreadable_answers_do_not_enter_debate_evidence(
+    debate: ModuleType, debate_files: dict[Path, str], monkeypatch: pytest.MonkeyPatch,
+    fault: str, code: int, calls: int,
+) -> None:
+    """Real failed classifications exclude evidence, reduce quorum and reject a judge."""
+    monkeypatch.setattr(debate, "vendor_ready", Mock(return_value=True))
+    read = Path.read_text
+    seen: list[tuple[str, str]] = []
+
+    def unreadable(path: Path, encoding: str = "utf-8", errors: str = "strict") -> str:
+        if (path.stem == fault and path.parent != debate.PROMPT_DIR) or (
+            fault == "quorum" and path.stem in ("propose-B", "propose-C", "propose-D")
+        ):
+            raise PermissionError("answer denied")
+        return read(path, encoding=encoding, errors=errors)
+
+    def run(
+        argv: list[str], prompt: str, out: Path, log: Path, timeout: int,
+        writes: bool, validate: object, taskkill: Path | None, **kwargs: object,
+    ) -> object:
+        seen.append((out.stem, prompt))
+        debate_files[out] = answer(out.stem.split("-")[0]) + f"\nUNIQUE-{out.stem}"
+        return debate.classify_output(out, 100.0, Mock(return_value=None))
+
+    monkeypatch.setattr(Path, "read_text", unreadable)
+    monkeypatch.setattr(debate, "run_call", run)
+    assert debate.main(ARGS) == code
+    assert len(seen) == calls
+    assert "failed (output unreadable:" in debate_files[Path("report.md")]
+    assert all(f"UNIQUE-{fault}" not in prompt for _, prompt in seen)
+    if fault == "propose-D":
+        assert all(stem != "critique-D" for stem, _ in seen)
+    if fault == "quorum":
+        assert all(stem.startswith("propose-") for stem, _ in seen)

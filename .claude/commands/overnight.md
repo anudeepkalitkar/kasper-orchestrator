@@ -43,6 +43,7 @@ when absent); never touch the items' wording except to change their state.
 2. **Then** set `overnight: off`.
 
 The same procedure runs when the hook says `Overnight ended (…)`, when Codex is unusable (seat
-exit 3), when a task cannot start (dirty or stale mainline) or a parking checkpoint is refused,
+exit 3; Antigravity's 3 in a dual review only parks the item, and a task with no arch-review
+and no re-entry never runs it), when a task cannot start (dirty or stale mainline) or a parking checkpoint is refused,
 when KASPER is ended, and as the first act of any new session that starts under a header still
 `on` for another session (session start prints `Overnight: on (session …)`).

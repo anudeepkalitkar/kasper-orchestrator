@@ -170,7 +170,7 @@ def test_agy_exit_precedence(
 @pytest.mark.parametrize("role", ["architect", "researcher"])
 def test_agy_never_judges(debate: ModuleType, debate_files: dict[Path, str], role: str) -> None:
     """Both roles reject an agy judge before any subprocess."""
-    assert debate.main([role, *ARGS[1:], "--judge", "agy:gemini-test"]) == 2
+    assert debate.main([role, *ARGS[1:], "--judge", "agy:gemini-4-neon-high"]) == 2
     debate.subprocess.Popen.assert_not_called()
 
 

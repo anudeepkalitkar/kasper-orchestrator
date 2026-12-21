@@ -26,7 +26,9 @@ canary is checked around every Claude call: a trip ends the debate.
 Antigravity (``agy``) seats propose and critique, never judge. agy has no sandbox this script
 can pin, so a seat is read-only by deny rules alone (``--settings``: every write, command and
 MCP call denied, plus the session's ``Read(...)`` denies translated to ``read_file(...)``).
-Web search and agy's own subagents stay available — the human's accepted risk, 2026-12-06.
+Web search stays available — the human's accepted risk, 2026-12-06 — but a subagent step
+invalidates the seat, and so does a stream whose ``init`` model is not a numbered
+``gemini-<digit>`` id (design 030): agy runs Gemini and never starts another vendor's model.
 The prompt goes in as one stream-json line and the seat's answer is the last
 ``agent_response`` message of the event stream.
 
@@ -42,11 +44,11 @@ Usage:
 Exit codes:
     0  complete — every seat ok, judge ok
     1  degraded — quorum met, judge ok, at least one proposer not ok in some phase
-    2  bad arguments: unknown vendor, an agy seat whose model is not ``gemini-*``, roster over
-       --max-calls, ``architect`` with a codex judge, any agy judge, an unreadable
-       prompt/brief, a cwd that is not a repository, an unwritable --out, Claude seat
-       isolation not configured, no deny rules, a malformed deny list or a ``Read`` deny agy
-       cannot express; or a report write failed
+    2  bad arguments: unknown vendor, an agy seat whose model is not a numbered
+       ``gemini-<digit>`` id, roster over --max-calls, ``architect`` with a codex judge, any
+       agy judge, an unreadable prompt/brief, a cwd that is not a repository, an unwritable
+       --out, Claude seat isolation not configured, no deny rules, a malformed deny list or a
+       ``Read`` deny agy cannot express; or a report write failed
     3  a vendor is unusable (not on PATH, not signed in — ``agy usage`` for agy — readiness
        timed out), or the hook canary tripped after a Claude call
     4  the judge call timed out and its process group was killed
@@ -58,6 +60,7 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -71,14 +74,9 @@ from string import ascii_uppercase
 from typing import IO, Literal, NamedTuple
 
 sys.path.insert(0, str(Path(__file__).parent))
-from codex_seat import (  # noqa: E402
-    NO_SUBAGENTS,
-    RUN_LOG_SUFFIX,
-    describe_argv,
-    kill_and_wait,
-    launch,
-    resolve_executables,
-)
+# ``codex_seat`` imports this module back, so its names are read as ``codex_seat.<name>`` at
+# call time only: no module-level statement here may read a ``codex_seat`` attribute.
+import codex_seat  # noqa: E402
 
 Role = Literal["researcher", "architect"]
 Phase = Literal["propose", "critique", "judge"]
@@ -110,7 +108,7 @@ PHASES: tuple[Phase, ...] = ("propose", "critique", "judge")
 #: Default proposers (the human's decision, 2026-12-06): one top Codex seat, one Antigravity
 #: seat, two Claude seats. The lower GPT-6 tiers are not served on the Codex sign-in this setup
 #: uses (HTTP 400, spike 2026-10-14); only the top tier answers. ``--seat`` still accepts any
-#: model id (``gemini-*`` only for agy).
+#: model id (a numbered ``gemini-<digit>`` id only for agy).
 DEFAULT_CLAUDE_PROPOSER: str = "sonnet"
 DEFAULT_CODEX_TOP: str = "gpt-6-astra"
 DEFAULT_AGY_PROPOSER: str = "gemini-4-neon-high"
@@ -119,8 +117,17 @@ DEFAULT_AGY_PROPOSER: str = "gemini-4-neon-high"
 #: arch-reviewer's vendor, and it is never agy, whose seats are read-only by deny rules alone.
 DEFAULT_JUDGE: tuple[str, str] = ("claude", "fable")
 
-#: agy serves Google's models and Anthropic's; only a Gemini id keeps the vendor mix honest.
-AGY_MODEL_PREFIX: str = "gemini-"
+#: agy serves Google's models and Anthropic's; only a numbered Gemini id keeps the vendor mix
+#: honest. A router id (``gemini-pro-orchestrator*``) may pick any model, so it does not match.
+AGY_MODEL_PATTERN: re.Pattern[str] = re.compile(r"^gemini-\d")
+
+#: What marks a subagent step in agy's event stream: the word in a step's type or tool name,
+#: or this key on the step. Either invalidates the seat — a subagent may run another model.
+SUBAGENT_MARKER: str = "subagent"
+SUBAGENT_INFO_KEY: str = "subagent_info"
+
+#: The word that marks a tool step's ``step_type`` when the step names its tool elsewhere.
+TOOL_STEP_MARKER: str = "tool"
 
 #: ``0s`` waits until the turn completes (agy's documented default), so the debate's own
 #: ``--timeout`` group kill is the only deadline.
@@ -135,8 +142,9 @@ AGY_MODE: str = "accept-edits"
 #: reports it as the seat's ``timeout``.
 AGY_TIMEOUT_EXIT: int = 3
 
-#: Every agy seat's base deny set: no write, no command, no MCP tool. Web search and agy's own
-#: subagents stay allowed by the human's decision (2026-12-06).
+#: Every agy seat's base deny set: no write, no command, no MCP tool. Web search stays allowed
+#: by the human's decision (2026-12-06); agy has no switch that turns subagents off, so a
+#: subagent step invalidates the seat after the fact (:func:`agy_step_problem`).
 AGY_BASE_DENY: tuple[str, ...] = ("write_file(*)", "command(*)", "mcp(*)")
 
 #: A Claude deny rule on reads, and the recursive suffix agy's directory form already implies
@@ -298,7 +306,7 @@ def parse_seat(value: str) -> tuple[str, str]:
 
     Raises:
         argparse.ArgumentTypeError: The text is not ``vendor:model``, the vendor is unknown,
-            or an agy seat names a model that is not ``gemini-*``.
+            or an agy seat names a model that is not a numbered ``gemini-<digit>`` id.
     """
     vendor, sep, model = value.partition(":")
     if not sep or not model:
@@ -306,9 +314,9 @@ def parse_seat(value: str) -> tuple[str, str]:
     if vendor not in VENDOR_ARGV:
         known = ", ".join(sorted(VENDOR_ARGV))
         raise argparse.ArgumentTypeError(f"unknown vendor {vendor!r} — known: {known}")
-    if vendor == "agy" and not model.startswith(AGY_MODEL_PREFIX):
+    if vendor == "agy" and not AGY_MODEL_PATTERN.match(model):
         raise argparse.ArgumentTypeError(
-            f"invalid agy model {model!r} — agy seats take {AGY_MODEL_PREFIX}* models only"
+            f"invalid agy model {model!r} — agy seats take a numbered gemini-<digit> id only"
         )
     return vendor, model
 
@@ -339,7 +347,7 @@ def vendor_ready(vendor: str, exe: Path, taskkill: Path | None = None) -> bool:
             killed first).
         OSError: The executable could not be launched.
     """
-    process = launch(
+    process = codex_seat.launch(
         [str(exe), *READINESS_ARGS[vendor]],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -348,7 +356,7 @@ def vendor_ready(vendor: str, exe: Path, taskkill: Path | None = None) -> bool:
     try:
         return process.wait(timeout=READINESS_TIMEOUT_SECONDS) == 0
     except subprocess.TimeoutExpired:
-        cleanup = kill_and_wait(process, taskkill)
+        cleanup = codex_seat.kill_and_wait(process, taskkill)
         if cleanup is not None:
             print(f"{vendor} readiness cleanup failed: {safe_text(cleanup)}", file=sys.stderr)
         raise
@@ -572,7 +580,7 @@ def codex_argv(exe: Path, seat: Seat, role: Role, out: Path, deny: Sequence[str]
     return [
         str(exe),
         "exec",
-        *NO_SUBAGENTS,
+        *codex_seat.NO_SUBAGENTS,
         "--ephemeral",
         "--sandbox",
         "read-only",
@@ -816,6 +824,91 @@ def agy_result(result: object) -> AgyResult | str:
     return conversation, status, len(denied)
 
 
+def agy_model_problem(raw: str) -> str | None:
+    """Check that an agy run reported a numbered Gemini model in its first ``init`` event.
+
+    ``init.model`` is the stream's only model field, and it is self-reported: this proves the
+    pin was honoured as far as agy says, not which model answered.
+
+    Args:
+        raw: The transcript, decoded with ``surrogateescape``.
+
+    Returns:
+        ``None`` when the first ``init`` event's model matches :data:`AGY_MODEL_PATTERN`, else
+        why the run does not count (no ``init``, no model, a router or a non-Gemini id).
+    """
+    for event in agy_events(raw):
+        if event.get("event") != "init":
+            continue
+        init = event.get("init")
+        model = init.get("model") if isinstance(init, dict) else None
+        if not isinstance(model, str):
+            return "no init model"
+        if not AGY_MODEL_PATTERN.match(model):
+            return f"init model {safe_text(model)} is not a numbered Gemini id"
+        return None
+    return "no init model"
+
+
+def agy_step_problem(raw: str, tools: frozenset[str] | None) -> str | None:
+    """Find the first step that invalidates an agy run: a subagent, or a tool not allowed.
+
+    A subagent step is one whose ``step_type`` or ``tool_name`` contains ``subagent`` or that
+    carries ``subagent_info``; it is rejected for every seat. A tool step is one that carries a
+    ``tool_name`` or whose ``step_type`` contains ``tool``. A payload that is not an object is
+    left to :func:`agy_seat_text`, which reports it as malformed.
+
+    Args:
+        raw: The transcript, decoded with ``surrogateescape``.
+        tools: The tool names a seat may use; ``None`` allows every tool (the debate seat).
+
+    Returns:
+        ``None`` when no step is rejected, else why the run does not count.
+    """
+    for event in agy_events(raw):
+        step = event.get("step_update") if event.get("event") == "step_update" else None
+        if not isinstance(step, dict):
+            continue
+        step_type, tool_name = step.get("step_type"), step.get("tool_name")
+        names = [name.lower() for name in (step_type, tool_name) if isinstance(name, str)]
+        if SUBAGENT_INFO_KEY in step or any(SUBAGENT_MARKER in name for name in names):
+            return "subagent step"
+        if tools is None:
+            continue
+        typed_as_tool = isinstance(step_type, str) and TOOL_STEP_MARKER in step_type.lower()
+        if tool_name is None and not typed_as_tool:
+            continue
+        if not isinstance(tool_name, str):
+            return "tool step without a tool name"
+        if tool_name not in tools:
+            return f"tool {safe_text(tool_name)} is not allowed in this seat"
+    return None
+
+
+def extract_gemini_response(log: Path, out: Path) -> str | None:
+    """Write an agy debate seat's answer only when the run was Gemini and used no subagent.
+
+    Args:
+        log: The call's transcript (stdout and stderr).
+        out: Where the answer is written; left untouched when there is none.
+
+    Returns:
+        ``None`` when the answer was written, else why the seat has no valid answer: the
+        model problem, the step problem, or what :func:`extract_agy_response` reports.
+
+    Raises:
+        OSError: ``out`` could not be written.
+    """
+    try:
+        raw = log.read_text(encoding="utf-8", errors="surrogateescape")
+    except OSError as exc:
+        return f"transcript unreadable: {exc}"
+    problem = agy_model_problem(raw) or agy_step_problem(raw, None)
+    if problem is not None:
+        return problem
+    return extract_agy_response(log, out)
+
+
 #: The vendor seam: vendor name → argv builder. A new vendor is one function, one entry here,
 #: and one line in :data:`READINESS_ARGS`; one that frames stdin or extracts its answer from a
 #: transcript adds an entry to :data:`STDIN_FRAMES` / :data:`RESPONSE_EXTRACTORS`.
@@ -830,7 +923,9 @@ STDIN_FRAMES: dict[str, Callable[[str], str]] = {"agy": agy_stdin}
 
 #: Vendors whose answer is extracted from the transcript after exit 0; their stdout goes to
 #: the transcript, as for :data:`WRITES_OUT`.
-RESPONSE_EXTRACTORS: dict[str, Callable[[Path, Path], str | None]] = {"agy": extract_agy_response}
+RESPONSE_EXTRACTORS: dict[str, Callable[[Path, Path], str | None]] = {
+    "agy": extract_gemini_response
+}
 
 #: A vendor's exit code meaning its own deadline passed — classified ``timeout``.
 TIMEOUT_EXITS: dict[str, int] = {"agy": AGY_TIMEOUT_EXIT}
@@ -900,14 +995,18 @@ def classify_output(out: Path, started: float, validate: Callable[[str], str | N
         validate: Returns the first offending heading, or ``None``.
 
     Returns:
-        ``empty``, ``invalid``, or ``ok`` with its detail (elapsed seconds for ``ok``).
+        ``empty``, ``invalid``, or ``ok`` with its detail (elapsed seconds for ``ok``); or
+        ``failed`` when the file exists but cannot be read — an I/O failure is never "no
+        output", because the file may hold an answer nobody could check.
     """
     try:
         if out.stat().st_mtime < started - MTIME_SLACK_SECONDS:
             return CallResult("empty", "stale output")
         text = out.read_text(encoding="utf-8")
-    except OSError:
+    except FileNotFoundError:
         return CallResult("empty", "no output")
+    except OSError as exc:
+        return CallResult("failed", safe_text(f"output unreadable: {exc}"))
     except UnicodeDecodeError:
         # Vendor-written bytes: undecodable output is no answer, never replaced characters.
         return CallResult("empty", "output is not valid UTF-8")
@@ -931,6 +1030,7 @@ def run_call(
     *,
     extract: Callable[[Path, Path], str | None] | None = None,
     timeout_exit: int | None = None,
+    cwd: Path | None = None,
 ) -> CallResult:
     """Run one headless call with the prompt on stdin, in its own process group.
 
@@ -939,7 +1039,8 @@ def run_call(
     and the call is awaited with ``wait`` — a surviving descendant can never block the
     debate. Outcomes are classified in a fixed order: launch error → ``failed``;
     timeout → ``timeout`` (group killed, bounded wait); non-zero exit → ``failed`` whatever the
-    file holds; missing/blank/stale file → ``empty``; a bad section → ``invalid``; else ``ok``.
+    file holds; an output file that exists but cannot be read → ``failed``;
+    missing/blank/stale file → ``empty``; a bad section → ``invalid``; else ``ok``.
 
     Args:
         argv: The resolved command.
@@ -953,6 +1054,7 @@ def run_call(
         extract: After exit 0, writes the answer from ``(log, out)`` and returns ``None``, or
             returns why there is none — then the call is ``empty`` with that detail.
         timeout_exit: An exit code meaning the CLI's own deadline passed — ``timeout``.
+        cwd: The working directory for the call; the caller's own when None.
 
     Returns:
         The classified :class:`CallResult`.
@@ -964,7 +1066,9 @@ def run_call(
     log.unlink(missing_ok=True)
     # The prompt goes in through a file, not a pipe: no writer thread, nothing to block on.
     prompt_file = Path(f"{out}{PROMPT_SUFFIX}")
-    prompt_file.write_text(prompt, encoding="utf-8")
+    # No newline translation: the CLI must read exactly the bytes the caller measured (a
+    # Windows text-mode write would turn each ``\n`` into ``\r\n``).
+    prompt_file.write_text(prompt, encoding="utf-8", newline="")
     started = time.time()
     with ExitStack() as files:
         stdin = files.enter_context(prompt_file.open(encoding="utf-8"))
@@ -979,13 +1083,13 @@ def run_call(
             stdout = files.enter_context(out.open("w", encoding="utf-8"))
             stderr = transcript
         try:
-            process = launch(argv, stdout=stdout, stderr=stderr, stdin=stdin)
+            process = codex_seat.launch(argv, stdout=stdout, stderr=stderr, stdin=stdin, cwd=cwd)
         except OSError as exc:
             return CallResult("failed", safe_text(str(exc)))
         try:
             returncode = process.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
-            cleanup = kill_and_wait(process, taskkill)
+            cleanup = codex_seat.kill_and_wait(process, taskkill)
             failure = "" if cleanup is None else f"; cleanup failed: {safe_text(cleanup)}"
             detail = f"{timeout}s{failure}"
             return CallResult("timeout", detail)
@@ -1091,7 +1195,7 @@ def run_phase(
                 argv,
                 stdin_text(seat.vendor, prompts[seat.label]),
                 out,
-                Path(f"{out}{RUN_LOG_SUFFIX}"),
+                Path(f"{out}{codex_seat.RUN_LOG_SUFFIX}"),
                 timeout,
                 seat.vendor in WRITES_OUT or extract is not None,
                 validate,
@@ -1204,7 +1308,7 @@ def probe_out(out: Path, seat_dir: Path) -> None:
     for pattern in ("propose-*.md", "critique-*.md", f"{JUDGE_LABEL}.md"):
         for stale in seat_dir.glob(pattern):
             stale.unlink()
-        for suffix in (RUN_LOG_SUFFIX, PROMPT_SUFFIX):
+        for suffix in (codex_seat.RUN_LOG_SUFFIX, PROMPT_SUFFIX):
             for stale in seat_dir.glob(pattern + suffix):
                 stale.unlink()
 
@@ -1228,7 +1332,7 @@ def print_plan(
         OSError: A prompt file or the brief is unreadable.
     """
     vendors = {seat.vendor for seat in [*proposers, judge]}
-    exes = resolve_executables(vendors)
+    exes = codex_seat.resolve_executables(vendors)
     for vendor in sorted(vendors - exes.keys()):
         print(f"note: {vendor} is not on PATH — a live run exits 3", file=sys.stderr)
     if CLAUDE_SETTING_SOURCES is None and "claude" in vendors:
@@ -1259,7 +1363,8 @@ def print_plan(
                 own,
             )
             tag = phase if phase == "judge" else f"{phase} {seat.label}"
-            print(f"[{tag}] {describe_argv([*argv, stdin_text(seat.vendor, prompt)])}")
+            shown = codex_seat.describe_argv([*argv, stdin_text(seat.vendor, prompt)])
+            print(f"[{tag}] {shown}")
 
 
 def readiness_failure(
@@ -1274,7 +1379,7 @@ def readiness_failure(
     Returns:
         ``(exes, reason)``; ``reason`` is ``None`` when every vendor is ready.
     """
-    exes = resolve_executables(vendors)
+    exes = codex_seat.resolve_executables(vendors)
     for vendor in sorted(vendors):
         if vendor not in exes:
             return exes, f"vendor {vendor} not resolved"

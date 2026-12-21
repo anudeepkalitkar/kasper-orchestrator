@@ -66,9 +66,11 @@ The findings that rule out a confined seat, each with its evidence (session scra
 - `--print-timeout 0s` is `agy`'s documented "wait until the turn completes", so the debate's own
   `--timeout` group kill is the only deadline.
 - `--mode accept-edits` because `auto` reads outside the workspace; deny rules hold in every mode.
-- Web search and `agy`'s own subagents stay available, by the human's decision.
-- `parse_seat` refuses an `agy` seat whose model does not start `gemini-` (exit 2): `agy` also
-  serves non-Google models, and only a Gemini id keeps the vendor mix real.
+- Web search stays available, by the human's decision. Since design 030 a subagent step, or a
+  stream whose `init.model` is not a numbered Gemini id, voids the seat (it becomes `empty`).
+- `parse_seat` refuses an `agy` seat whose model does not match `gemini-<digit>` (exit 2; a
+  router id is refused too): `agy` also serves non-Google models, and only a Gemini id keeps the
+  vendor mix real.
 
 ### Prompt in, answer out
 
@@ -99,7 +101,9 @@ The findings that rule out a confined seat, each with its evidence (session scra
   A malformed stream — a `step_update` or `result` payload of the wrong shape — is also `empty`
   with its reason; any other failure inside the parse is `empty` with
   `malformed agy stream: <exception type>`, never an exception. A final message that is not valid
-  Unicode (a lone surrogate) is `empty` (`final message is not valid Unicode`).
+  Unicode (a lone surrogate) is `empty` (`final message is not valid Unicode`). A seat file that
+  exists but cannot be stat'd or read is `failed` (`output unreadable: …`), never `empty`: it is
+  no proposal or critique and counts against quorum, and a failed judge ends the debate with 5.
   A deny-rule hit is a tool error inside the turn, not a `denied_actions` entry, so a seat whose
   write was refused still answers.
 
@@ -143,6 +147,8 @@ project's `.git`, and may use web search. File writes, shell and MCP are denied 
 settings — the tool's setting, not an OS sandbox. A subagent can read the worktree copy of a file
 a project-local deny covers; today's session denies all name paths outside the project, so no copy
 holds them. Any other `agy` role needs a new decision. Recorded in `.claude/rules/boundaries.md`.
+The reviewer and arch-reviewer roles were added on 2026-12-18: see
+`docs/design/030-antigravity-review-seats.md` (it also owns the subagent and model rules).
 
 ## Unverified
 
@@ -152,5 +158,5 @@ holds them. Any other `agy` role needs a new decision. Recorded in `.claude/rule
 
 ## Not built / later
 
-- `agy` verification seats (tester, reviewer, arch-reviewer).
+- An `agy` tester seat (the reviewer and arch-reviewer were built by design 030).
 - "Every vendor in every role" — parked by the human; no decisions made.

@@ -88,7 +88,9 @@ def seat_files(
         Path("brief.md"): "Task brief\n",
     }
 
-    def read_text(path: Path, encoding: str | None = None) -> str:
+    def read_text(
+        path: Path, encoding: str | None = None, errors: str = "strict"
+    ) -> str:
         assert encoding == "utf-8"
         if path not in files:
             raise FileNotFoundError(str(path))
@@ -123,7 +125,17 @@ def seat_process(codex_seat: ModuleType, monkeypatch: pytest.MonkeyPatch) -> Moc
 
 
 @pytest.fixture
-def debate_files(debate: ModuleType, monkeypatch: pytest.MonkeyPatch) -> dict[Path, str]:
+def debate_newlines() -> dict[Path, str | None]:
+    """Record the newline policy supplied to each in-memory text write."""
+    return {}
+
+
+@pytest.fixture
+def debate_files(
+    debate: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    debate_newlines: dict[Path, str | None],
+) -> dict[Path, str]:
     """Supply a wholly in-memory filesystem and frozen clock for debate execution."""
     files = {Path("brief.md"): "Task brief"}
     for name in ("propose", "critique", "judge", "architect", "researcher"):
@@ -135,8 +147,11 @@ def debate_files(debate: ModuleType, monkeypatch: pytest.MonkeyPatch) -> dict[Pa
             raise FileNotFoundError(str(path))
         return files[path]
 
-    def write(path: Path, text: str, encoding: str = "utf-8") -> int:
+    def write(
+        path: Path, text: str, encoding: str = "utf-8", newline: str | None = None
+    ) -> int:
         files[path] = text
+        debate_newlines[path] = newline
         return len(text)
 
     def unlink(path: Path, missing_ok: bool = False) -> None:
@@ -158,7 +173,7 @@ def debate_files(debate: ModuleType, monkeypatch: pytest.MonkeyPatch) -> dict[Pa
     monkeypatch.setattr(Path, "is_dir", lambda p: p == Path("/project/.git"))
     monkeypatch.setattr(Path, "mkdir", Mock())
     monkeypatch.setattr(Path, "glob", lambda p, pattern: iter(()))
-    monkeypatch.setattr(Path, "open", lambda p, *a, **kw: io.StringIO())
+    monkeypatch.setattr(Path, "open", lambda p, *a, **kw: io.StringIO(files.get(p, "")))
     monkeypatch.setattr(debate.argparse, "_", lambda message: message)
     monkeypatch.setattr(debate.time, "time", lambda: 100.0)
     monkeypatch.setattr(debate.shutil, "which", lambda name: f"/resolved/{name}")

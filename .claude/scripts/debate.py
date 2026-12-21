@@ -1537,7 +1537,8 @@ def judge_phase(
         return failed(EXIT_NO_ANSWER, f"judge output {verdict.detail}", seat_dir)
     answer = answer_text(verdict)
     if answer is None:
-        return failed(EXIT_NO_ANSWER, f"judge {verdict.outcome}: {verdict.detail}", seat_dir)
+        reason = f"judge {outcome_label(verdict)}: {verdict.detail}"
+        return failed(EXIT_NO_ANSWER, reason, seat_dir)
     return answer
 
 

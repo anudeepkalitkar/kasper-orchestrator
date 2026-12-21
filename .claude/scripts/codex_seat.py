@@ -951,7 +951,7 @@ def agy_verdict(
         if problem is not None:
             return code, f"agy run does not count: {problem} — {trail}"
     if result.outcome != "ok":
-        return EXIT_NO_VERDICT, f"agy {result.outcome} ({result.detail}) — {trail}"
+        return EXIT_NO_VERDICT, f"agy {debate.outcome_label(result)} ({result.detail}) — {trail}"
     if report is None or not report.strip():
         return EXIT_NO_VERDICT, f"agy wrote no report — {trail}"
     if seat == "arch-reviewer":

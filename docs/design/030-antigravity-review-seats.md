@@ -65,9 +65,10 @@ The human's fixed decisions:
 - **New functions:** `agy_report_path(out)` (`review.md` → `review.agy.md`, transcript
   `review.agy.md.log`); `fence(text)` (a backtick fence one longer than the text's longest run,
   at least 3); `change_under_review(project, base)` and `attached(project, paths)`, both `-> str`
-  and raising `ValueError` (§Diff hand-off); `run_agy(...) -> tuple[int, str]`, which prints
-  nothing; and the pure `merge_exits(codex, agy) -> int`.
-- **`run_codex(...)`** is today's `run_seat` body from `which("codex")` on, moved unchanged.
+  and raising `ValueError` (§Diff hand-off); `run_agy(...) -> tuple[int, str, str | None]` (code, reason, the report
+  text kept only for a verdict), which prints nothing; and the pure `merge_exits(codex, agy) -> int`.
+- **`run_codex(...)`** is today's `run_seat` body from `which("codex")` on, moved, plus a keyword
+  `unreadable_exit` (default 5) for a report that exists but cannot be read or decoded.
   `run_seat` sequences the vendors (§Flow).
 - **`parse_args`** gains `--vendor` (default `codex`), `--agy-model` (checked against
   `debate.AGY_MODEL_PATTERN`, default `debate.DEFAULT_AGY_PROPOSER`), `--diff-base REF`, and a
@@ -155,15 +156,20 @@ Read other repository files for context only. Your first-line contract above sti
 run_seat: project, paths, build_prompt                    → 2 on failure (as today)
   agy requested: framed stdin, deny rules, output preflight → 2 on failure, no child of either vendor started
   --dry-run: print Codex argv, then agy argv; exit 0
-  ThreadPoolExecutor(1).submit(run_agy)                   → (code, reason), prints nothing
+  ThreadPoolExecutor(1).submit(run_agy)                   → (code, reason, report|None), prints nothing
   Codex requested: "== codex ==" (both only); run_codex() prints as today; in both, its 2 → 3
-  agy result: "== agy ==" (both only); echo agy report (display only: a failed read-back warns on stderr, exit unchanged); reason on stderr
+  agy result: "== agy ==" (both only); echo the report text run_agy returned (display only, no re-read); reason on stderr
   both: print "SEAT-EXITS codex=<c> agy=<a> merged=<m>"; exit m; else that vendor's code
 ```
 
 Each vendor has its own timeout and process group, and one never cancels the other. Each
 vendor deletes its own report before it starts (`run_call` does this for agy), so a
 single-vendor retry with the same `--out` touches only that vendor's files.
+
+Every report and transcript is read exactly once per run (`read_once`, a `FileRead` value
+carried forward); a failed first read decides the exit and nothing is re-read, so an I/O failure
+cannot turn into a retryable 5 on a second look. Undecodable (non-UTF-8) input no longer
+crashes: a Codex report is 5 alone and 3 under `both`, the brief is 2, an agy report is 5.
 
 `run_agy`, in order:
 
@@ -198,12 +204,12 @@ There is no new code. Each vendor maps onto the existing table:
 | 0 | approve / non-empty arch report | the same |
 | 1 | `REVIEW: changes` | `REVIEW: changes` |
 | 2 | bad call or input | bad call, the diff hand-off, deny rules, the output preflight (a directory or unwritable location at any of the run's files), `--out .`, an `--attach` symlink loop — all before any child of either vendor starts |
-| 3 | not on PATH, not signed in, not runnable; under `both` also a Codex 2 after the preflight, or a Codex report that exists but cannot be read (Codex-only: 5) | not on PATH, `agy usage` not ready, no `taskkill`, launch error, an `OSError` on agy's own files after launch (blocked, no retry: `run_call` `failed` with `output unreadable`, or an unreadable transcript or report), non-zero exit other than its own timeout 3, **`agy_model_problem`**, a non-verdict report that could not be removed (the leftover path named) |
+| 3 | not on PATH, not signed in, not runnable; under `both` also a Codex 2 after the preflight, or a Codex report that exists but cannot be read or decoded (Codex-only: 5) | not on PATH, `agy usage` not ready, no `taskkill`, launch error, an `OSError` on agy's own files after launch (blocked, no retry: `run_call` `failed` with `output unreadable`, or an unreadable transcript or report), non-zero exit other than its own timeout 3, **`agy_model_problem`**, a non-verdict report that could not be removed (the leftover path named) |
 | 4 | timeout | `run_call` `timeout` (our kill or agy's exit 3) |
 | 5 | no verdict / empty report | **`agy_step_problem(raw, AGY_REVIEW_TOOLS)`** (subagent, web search, unlisted tool), `run_call` `empty` (status, denied actions, empty message), no verdict, empty arch report, a framed stdin over `AGY_MAX_PROMPT_BYTES` (never sent) |
 
 The agy order is: `failed` → 3, `timeout` → 4, model problem → 3, step problem → 5, `empty` → 5,
-then the verdict, read from agy's report directly (unreadable → 3, not UTF-8 → 5). Every agy
+then the verdict, taken from the one read of agy's report (unreadable → 3, not UTF-8 → 5). Every agy
 exit other than 0 or 1 removes agy's report (`discard_report`), so none survives one; the
 transcript stays. A wrong model is 3 (stop) rather
 than 5 (retry), because it points to configuration, not to one bad run.

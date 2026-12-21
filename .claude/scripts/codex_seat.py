@@ -58,7 +58,8 @@ Exit codes (per vendor; agy's meaning follows the Codex one where it differs):
        a working directory that is not a repository · agy: also a vendor flag that does not
        fit the seat, a failed diff or attachment hand-off, unusable deny rules
     3  Codex is unusable — not signed in, or not on PATH · agy: not on PATH, ``agy usage``
-       not ready, a launch error or failed run, or a stream whose model is not Gemini
+       not ready, a launch error or failed run, or a stream whose model is not Gemini ·
+       with agy: a report or transcript of either vendor that exists but cannot be read
     4  the run exceeded --timeout and was killed · agy: also its own deadline
     5  tester/reviewer: Codex finished but wrote no parseable verdict line (an empty
        report included) · arch-reviewer: Codex finished but its report is empty or absent ·
@@ -79,7 +80,7 @@ import sys
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import IO, Literal
+from typing import IO, Literal, NamedTuple
 
 sys.path.insert(0, str(Path(__file__).parent))
 # ``debate`` imports this module back, so its names are read as ``debate.<name>`` at call
@@ -210,6 +211,7 @@ def build_prompt(seat: Seat, brief: Path, stacks: Sequence[str] = ()) -> str:
 
     Raises:
         OSError: The role prompt, a stack prompt, or the brief could not be read.
+        UnicodeDecodeError: One of them is not valid UTF-8.
     """
     parts = [(ROLE_PROMPT_DIR / f"{seat}.md").read_text(encoding="utf-8").rstrip()]
     for name in stacks:
@@ -285,7 +287,40 @@ def is_logged_in(codex: str = "codex") -> bool:
         return False
 
 
-def read_verdict(out: Path, seat: Seat) -> Literal["pass", "fail"] | None:
+class FileRead(NamedTuple):
+    """The one read a run makes of a report or transcript, carried to every consumer.
+
+    A run reads each such file exactly once (:func:`read_once`) and passes this value on, so
+    a failed read stays failed: no later step can re-open the file, find it readable, and
+    turn an I/O failure into a retryable "no verdict".
+
+    Attributes:
+        text: The decoded content; None when the read failed.
+        error: What stopped the read — ``FileNotFoundError`` for an absent file; None when
+            it was read.
+    """
+
+    text: str | None
+    error: OSError | UnicodeDecodeError | None = None
+
+
+def read_once(path: Path, errors: str = "strict") -> FileRead:
+    """Read a report or transcript, keeping a failure as a value instead of raising.
+
+    Args:
+        path: The file to read as UTF-8.
+        errors: The decode error handler; ``surrogateescape`` for a vendor's raw stream.
+
+    Returns:
+        The :class:`FileRead` — the only one a run may make of ``path``.
+    """
+    try:
+        return FileRead(path.read_text(encoding="utf-8", errors=errors))
+    except (OSError, UnicodeDecodeError) as exc:
+        return FileRead(None, exc)
+
+
+def read_verdict(report: str, seat: Seat) -> Literal["pass", "fail"] | None:
     """Read a seat's verdict from the first line of its report.
 
     The match is exact — no leading blank line, no surrounding whitespace, no other
@@ -293,19 +328,16 @@ def read_verdict(out: Path, seat: Seat) -> Literal["pass", "fail"] | None:
     shown it did the work, so anything else is "no verdict" rather than a guess.
 
     Args:
-        out: The file Codex wrote its final message to.
+        report: The seat's final message, as its one read returned it (empty when absent).
         seat: ``tester`` or ``reviewer``; the seat picks the accepted lines from
             :data:`VERDICT_LINES`.
 
     Returns:
-        ``"pass"`` (green / approve), ``"fail"`` (red / changes), or None when the file
-        is missing, empty, or its first line is not exactly one of the seat's lines.
+        ``"pass"`` (green / approve), ``"fail"`` (red / changes), or None when the report
+        is empty or its first line is not exactly one of the seat's lines.
     """
     passing, failing = VERDICT_LINES[seat]
-    try:
-        lines = out.read_text(encoding="utf-8").splitlines()
-    except OSError:
-        return None
+    lines = report.splitlines()
     first_line = lines[0] if lines else ""
     if first_line == passing:
         return "pass"
@@ -314,29 +346,23 @@ def read_verdict(out: Path, seat: Seat) -> Literal["pass", "fail"] | None:
     return None
 
 
-def echo_report(out: Path, max_lines: int, *, note_overflow: bool) -> bool:
+def echo_report(report: str, out: Path, max_lines: int, *, note_overflow: bool) -> None:
     """Print the seat's final message, truncated so one run cannot flood KASPER.
 
     Args:
-        out: The file Codex wrote its final message to.
+        report: The seat's final message, as its one read returned it.
+        out: The file it was read from, named when the echo is cut.
         max_lines: How many lines to echo before cutting the rest.
         note_overflow: Whether a truncated echo ends with a pointer at the file.
             Ranked findings are legitimately longer than the echo, so the reviewer
             says where the rest is; a tester report over its contracted length is a
             defect its transcript already records, and the caller prints the path on
             the next line regardless, so the pointer would only be noise.
-
-    Returns:
-        False when the report could not be read, so nothing was echoed; True otherwise.
     """
-    try:
-        lines = out.read_text(encoding="utf-8").splitlines()
-    except OSError:
-        return False  # The caller reports the missing report; there is nothing to echo.
+    lines = report.splitlines()
     print("\n".join(lines[:max_lines]))
     if note_overflow and len(lines) > max_lines:
         print(f"… full report in {out}")
-    return True
 
 
 def describe_argv(argv: list[str]) -> str:
@@ -498,21 +524,6 @@ def find_project_root(start: Path) -> Path | None:
     return Path(top) if found.returncode == 0 and top else None
 
 
-def has_report(out: Path) -> bool:
-    """Report whether Codex left a non-empty final message at ``out``.
-
-    Args:
-        out: The file Codex wrote its final message to.
-
-    Returns:
-        True when the file exists and holds at least one non-whitespace character.
-    """
-    try:
-        return bool(out.read_text(encoding="utf-8").strip())
-    except OSError:
-        return False
-
-
 def agy_report_path(out: Path) -> Path:
     """Name agy's report beside Codex's: ``review.md`` → ``review.agy.md``.
 
@@ -672,7 +683,14 @@ def merge_exits(codex: int, agy: int) -> int:
 
 
 def run_codex(
-    seat: Seat, project: Path, out: Path, prompt: str, timeout: int, dry_run: bool
+    seat: Seat,
+    project: Path,
+    out: Path,
+    prompt: str,
+    timeout: int,
+    dry_run: bool,
+    *,
+    unreadable_exit: int = EXIT_NO_VERDICT,
 ) -> int:
     """Run the Codex half of a seat and return its exit code.
 
@@ -683,6 +701,9 @@ def run_codex(
         prompt: The composed prompt from :func:`build_prompt`.
         timeout: Seconds before the Codex run is killed.
         dry_run: Print the command instead of running it.
+        unreadable_exit: The code for a report that exists but cannot be read or decoded.
+            Alone, Codex keeps "no verdict"; a dual run passes 3, because a retry cannot fix
+            local I/O.
 
     Returns:
         A process exit code as documented in the module docstring.
@@ -742,9 +763,27 @@ def run_codex(
         print(f"cannot prepare {out} for this run: {exc}", file=sys.stderr)
         return EXIT_BAD_ARGUMENTS
 
+    # The report's one read: the echo and the verdict below both work from this value, so a
+    # read that failed cannot be undone by a later one that happens to succeed.
+    report = read_once(out)
+    if report.text is None and not isinstance(report.error, FileNotFoundError):
+        print(
+            f"codex report unreadable ({report.error}) — do not read {out} — transcript: {log}",
+            file=sys.stderr,
+        )
+        return unreadable_exit
+    reviewer = seat != "tester"
+    if report.text is not None:
+        echo_report(
+            report.text,
+            out,
+            REVIEWER_ECHO_LINES if reviewer else TESTER_ECHO_LINES,
+            note_overflow=reviewer,
+        )
+    text = report.text or ""
+
     if seat == "arch-reviewer":
-        echo_report(out, REVIEWER_ECHO_LINES, note_overflow=True)
-        if not has_report(out):
+        if not text.strip():
             print(
                 f"codex exited {returncode} but wrote no report — transcript: {log}",
                 file=sys.stderr,
@@ -752,13 +791,7 @@ def run_codex(
             return EXIT_NO_VERDICT
         return 0
 
-    reviewer = seat == "reviewer"
-    echo_report(
-        out,
-        REVIEWER_ECHO_LINES if reviewer else TESTER_ECHO_LINES,
-        note_overflow=reviewer,
-    )
-    verdict = read_verdict(out, seat)
+    verdict = read_verdict(text, seat)
     if verdict is None:
         print(
             f"codex exited {returncode} but wrote no `{VERDICT_LINES[seat][0]}` or"
@@ -848,24 +881,6 @@ def probe_outputs(paths: Sequence[Path]) -> None:
         path.unlink()
 
 
-def report_io_error(out: Path) -> OSError | None:
-    """Tell an unreadable report from a missing one.
-
-    Args:
-        out: A vendor's report.
-
-    Returns:
-        The error that stops the report being read; None when it reads or does not exist.
-    """
-    try:
-        out.read_bytes()
-    except FileNotFoundError:
-        return None
-    except OSError as exc:
-        return exc
-    return None
-
-
 def discard_report(out: Path, code: int, reason: str) -> tuple[int, str]:
     """Remove agy's report unless the run ended in a verdict, so no other exit leaves one.
 
@@ -893,34 +908,26 @@ def discard_report(out: Path, code: int, reason: str) -> tuple[int, str]:
     return code, reason
 
 
-def agy_exit(seat: Seat, result: debate.CallResult, out: Path, log: Path) -> tuple[int, str]:
-    """Map a finished agy call onto this script's exit codes; keep a report only on a verdict.
-
-    Args:
-        seat: ``reviewer`` or ``arch-reviewer``.
-        result: What ``debate.run_call`` classified.
-        out: agy's report.
-        log: agy's transcript.
-
-    Returns:
-        ``(exit code, reason)`` from :func:`agy_verdict`, after :func:`discard_report`.
-    """
-    return discard_report(out, *agy_verdict(seat, result, out, log))
-
-
-def agy_verdict(seat: Seat, result: debate.CallResult, out: Path, log: Path) -> tuple[int, str]:
-    """Classify a finished agy call, in a fixed order, without touching its files.
+def agy_verdict(
+    seat: Seat,
+    result: debate.CallResult,
+    stream: FileRead | None,
+    report: str | None,
+    log: Path,
+) -> tuple[int, str]:
+    """Classify a finished agy call, in a fixed order, from values alone — it opens no file.
 
     ``failed`` → 3 (a launch error, a non-zero exit, or a report that exists but cannot be
-    read), ``timeout`` → 4, a model problem → 3 (configuration, so stop rather than retry), a
-    step problem → 5, ``empty`` → 5, then the verdict as for Codex. Any I/O error on agy's own
-    files is 3: a retry cannot fix it, and it is never "no verdict".
+    read), ``timeout`` → 4, an unread transcript → 3, a model problem → 3 (configuration, so
+    stop rather than retry), a step problem → 5, ``empty`` → 5, then the verdict as for Codex.
+    Any I/O error on agy's own files is 3: a retry cannot fix it, and it is never "no verdict".
 
     Args:
         seat: ``reviewer`` or ``arch-reviewer``.
         result: What ``debate.run_call`` classified.
-        out: agy's report.
-        log: agy's transcript.
+        stream: The transcript's one read; None when the call never got as far as reading it.
+        report: agy's report as its one read returned it; None when it was not read.
+        log: agy's transcript, named in the reason only.
 
     Returns:
         ``(exit code, reason)``; the reason is empty when there is nothing to say.
@@ -930,38 +937,28 @@ def agy_verdict(seat: Seat, result: debate.CallResult, out: Path, log: Path) -> 
         return EXIT_CODEX_UNUSABLE, f"agy failed ({result.detail}) — {trail}"
     if result.outcome == "timeout":
         return EXIT_TIMEOUT, f"agy timed out ({result.detail}) — {trail}"
-    try:
-        raw = log.read_text(encoding="utf-8", errors="surrogateescape")
-    except OSError as exc:
+    if stream is None or stream.text is None:
         # An unread stream proves neither the model nor the steps, and a retry cannot fix
         # local I/O: agy's own files failing after launch is "unusable", never "no verdict".
-        return EXIT_CODEX_UNUSABLE, f"agy transcript unreadable: {exc}"
+        error = "it was never read" if stream is None else stream.error
+        return EXIT_CODEX_UNUSABLE, f"agy transcript unreadable: {error} — {trail}"
     for problem, code in (
-        (debate.agy_model_problem(raw), EXIT_CODEX_UNUSABLE),
-        (debate.agy_step_problem(raw, AGY_REVIEW_TOOLS), EXIT_NO_VERDICT),
+        (debate.agy_model_problem(stream.text), EXIT_CODEX_UNUSABLE),
+        (debate.agy_step_problem(stream.text, AGY_REVIEW_TOOLS), EXIT_NO_VERDICT),
     ):
         if problem is not None:
             return code, f"agy run does not count: {problem} — {trail}"
     if result.outcome != "ok":
         return EXIT_NO_VERDICT, f"agy {result.outcome} ({result.detail}) — {trail}"
-    # Read here rather than through ``read_verdict``/``has_report``, which fold an unreadable
-    # file into "no verdict": for agy's own report that is an I/O failure, exit 3.
-    try:
-        report = out.read_text(encoding="utf-8")
-    except OSError as exc:
-        return EXIT_CODEX_UNUSABLE, f"agy report unreadable: {exc} — {trail}"
-    except UnicodeDecodeError:
-        return EXIT_NO_VERDICT, f"agy's report is not valid UTF-8 — {trail}"
-    if seat == "arch-reviewer":
-        if report.strip():
-            return 0, ""
+    if report is None or not report.strip():
         return EXIT_NO_VERDICT, f"agy wrote no report — {trail}"
-    passing, failing = VERDICT_LINES[seat]
-    lines = report.splitlines()
-    first_line = lines[0] if lines else ""
-    if first_line not in (passing, failing):
+    if seat == "arch-reviewer":
+        return 0, ""
+    verdict = read_verdict(report, seat)
+    if verdict is None:
+        passing, failing = VERDICT_LINES[seat]
         return EXIT_NO_VERDICT, f"agy wrote no `{passing}` or `{failing}` first line — {trail}"
-    return (EXIT_FAIL_VERDICT if first_line == failing else 0), ""
+    return (EXIT_FAIL_VERDICT if verdict == "fail" else 0), ""
 
 
 def run_agy(
@@ -972,11 +969,13 @@ def run_agy(
     deny: Sequence[str],
     model: str,
     timeout: int,
-) -> tuple[int, str]:
+) -> tuple[int, str, str | None]:
     """Run the agy half of a review seat; print nothing, so it can run beside Codex.
 
     Every bad-call refusal (exit 2) is the caller's, made before any vendor starts; from here
-    on a failure is agy's own: 3, 4 or 5.
+    on a failure is agy's own: 3, 4 or 5. The transcript and the report are each read once
+    (:func:`read_once`, and ``debate.run_call``'s own read of the report); the verdict and the
+    caller's echo work from those values.
 
     Args:
         seat: ``reviewer`` or ``arch-reviewer``.
@@ -989,8 +988,8 @@ def run_agy(
         timeout: Seconds before agy's process group is killed.
 
     Returns:
-        ``(exit code, reason)`` as documented in the module docstring; the reason is empty
-        on a verdict.
+        ``(exit code, reason, report)`` — the code as documented in the module docstring, a
+        reason that is empty on a verdict, and the report's text on a verdict, else None.
     """
     # Measured on the bytes agy actually reads: the framed line, not the prompt inside it.
     size = len(payload.encode("utf-8"))
@@ -1000,24 +999,45 @@ def run_agy(
             EXIT_NO_VERDICT,
             f"change exceeds the probed input size ({size} > {AGY_MAX_PROMPT_BYTES} bytes)"
             " — not sent to agy, and a retry cannot help",
+            None,
         )
     found = shutil.which("agy")
     if found is None:
-        return EXIT_CODEX_UNUSABLE, "agy is not on PATH — install Antigravity's CLI."
+        return EXIT_CODEX_UNUSABLE, "agy is not on PATH — install Antigravity's CLI.", None
     exe = Path(found)
     taskkill_path = shutil.which("taskkill") if sys.platform == "win32" else None
     taskkill = Path(taskkill_path) if taskkill_path else None
     if sys.platform == "win32" and taskkill is None:
-        return EXIT_CODEX_UNUSABLE, "taskkill not resolved — cannot guarantee a timed-out kill."
+        reason = "taskkill not resolved — cannot guarantee a timed-out kill."
+        return EXIT_CODEX_UNUSABLE, reason, None
     try:
         if not debate.vendor_ready("agy", exe, taskkill):
-            return EXIT_CODEX_UNUSABLE, "agy is not ready — `agy usage` failed; sign in, retry."
+            reason = "agy is not ready — `agy usage` failed; sign in, retry."
+            return EXIT_CODEX_UNUSABLE, reason, None
     except subprocess.TimeoutExpired:
-        return EXIT_CODEX_UNUSABLE, "agy readiness (`agy usage`) timed out."
+        return EXIT_CODEX_UNUSABLE, "agy readiness (`agy usage`) timed out.", None
     except OSError as exc:
-        return EXIT_CODEX_UNUSABLE, f"agy is not runnable: {exc}"
+        return EXIT_CODEX_UNUSABLE, f"agy is not runnable: {exc}", None
 
-    def no_sections(text: str) -> str | None:
+    # Each file's one read lands here, from inside ``debate.run_call``: the transcript's in
+    # ``extract`` and the report's (``run_call`` reads it to classify it) in ``keep_report``.
+    streams: list[FileRead] = []
+    reports: list[str] = []
+
+    def extract(log: Path, out: Path) -> str | None:
+        stream = read_once(log, errors="surrogateescape")
+        streams.append(stream)
+        if stream.text is None:
+            return f"transcript unreadable: {stream.error}"
+        text, problem = debate.agy_seat_text(stream.text)
+        if text is None:
+            return problem
+        # agy_seat_text guarantees ``text`` encodes as UTF-8; an OSError here is run_call's.
+        out.write_text(text, encoding="utf-8")
+        return None
+
+    def keep_report(text: str) -> str | None:
+        reports.append(text)
         return None  # a review has no debate sections; its first line is judged afterwards
 
     log = Path(f"{out}{RUN_LOG_SUFFIX}")
@@ -1029,19 +1049,24 @@ def run_agy(
             log,
             timeout,
             True,
-            no_sections,
+            keep_report,
             taskkill,
-            extract=debate.extract_agy_response,
+            extract=extract,
             timeout_exit=debate.AGY_TIMEOUT_EXIT,
             cwd=project,
         )
     except OSError as exc:
         # The files were proven writable before any vendor started (probe_outputs), so
         # this is the run itself failing on local I/O — agy unusable, not a bad call.
-        return discard_report(
+        code, reason = discard_report(
             out, EXIT_CODEX_UNUSABLE, f"agy run failed on its own files ({out}): {exc}"
         )
-    return agy_exit(seat, result, out, log)
+        return code, reason, None
+    stream = streams[0] if streams else None
+    report = reports[0] if reports else None
+    code, reason = discard_report(out, *agy_verdict(seat, result, stream, report, log))
+    # Only a verdict keeps its report, on disk and here alike.
+    return code, reason, report if code in (0, EXIT_FAIL_VERDICT) else None
 
 
 def run_seat(
@@ -1093,7 +1118,7 @@ def run_seat(
     brief, out = brief.resolve(), out.resolve()
     try:
         prompt = build_prompt(seat, brief, stacks)
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError) as exc:
         print(f"cannot read the seat's prompt: {exc}", file=sys.stderr)
         return EXIT_BAD_ARGUMENTS
     if vendor == "codex":
@@ -1138,24 +1163,21 @@ def run_seat(
         pending = pool.submit(run_agy, seat, project, agy_out, payload, deny, model, timeout)
         if both:
             print("== codex ==")
-            codex_code = run_codex(seat, project, out, prompt, timeout, dry_run)
+            # A report Codex wrote but this run cannot read is 3 here, decided by the one
+            # read ``run_codex`` makes: alone it is "no verdict", but beside agy that would
+            # be a retry for something a retry cannot fix.
+            codex_code = run_codex(
+                seat, project, out, prompt, timeout, dry_run, unreadable_exit=EXIT_CODEX_UNUSABLE
+            )
             if codex_code == EXIT_BAD_ARGUMENTS:
                 # The call and every output path were validated before either vendor started,
                 # so the only 2 Codex can still return is its own files failing mid-run, after
                 # its sign-in check and beside a running agy: not a bad call — Codex unusable.
                 codex_code = EXIT_CODEX_UNUSABLE
-            if codex_code == EXIT_NO_VERDICT and (error := report_io_error(out)) is not None:
-                # Codex's own readers fold an unreadable report into "no verdict"; in a dual
-                # run that would be a retry for something a retry cannot fix.
-                print(f"codex report unreadable ({error}) — do not read {out}", file=sys.stderr)
-                codex_code = EXIT_CODEX_UNUSABLE
             print("== agy ==")
-        agy_code, reason = pending.result()
-    if agy_code in (0, EXIT_FAIL_VERDICT) and not echo_report(
-        agy_out, REVIEWER_ECHO_LINES, note_overflow=True
-    ):
-        # Display only: the verdict was read from this file a moment ago, so the code stands.
-        print(f"warning: agy's report could not be echoed — read {agy_out}", file=sys.stderr)
+        agy_code, reason, agy_report = pending.result()
+    if agy_report is not None:
+        echo_report(agy_report, agy_out, REVIEWER_ECHO_LINES, note_overflow=True)
     if reason:
         print(f"agy {seat}: {debate.safe_text(reason)}", file=sys.stderr)
     if codex_code is None:

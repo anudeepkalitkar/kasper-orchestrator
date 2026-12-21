@@ -1,4 +1,4 @@
-"""Unit tier for ``.claude/scripts/notify.py``: the per-event sound map and how it plays.
+"""Unit tier for ``notify.py``: per-event sounds, popup content, clicks and fallbacks.
 
 Task 005's mapping table is the requirement, so the six platform x event paths are written
 out here as literals — copied from the task doc, never read back from ``NATIVE_SOUNDS`` —
@@ -8,8 +8,10 @@ The tier's no-I/O rule holds throughout: ``select_sound`` takes its existence pr
 an argument, ``play``'s two ``.is_file()`` calls are answered by a patched
 :meth:`pathlib.Path.is_file` over a set of names, the player is a recording stub in place
 of ``subprocess``/``shutil``, Windows' ``winsound`` is a stub carrying the real flag values,
-and ``main`` reads an in-memory ``StringIO``. Nothing here spawns a process, stats a file,
-or makes a sound. The one disk touch is loading the script by path, which is what an
+and ``main`` reads an in-memory ``StringIO``. The autouse ``forbid_popup_io`` guard rejects
+unfaked subprocess, PATH and project-root lookups; popup tests supply recording fakes.
+Nothing here spawns a process, posts a notification, stats a file, or makes a sound.
+The one disk touch is loading the script by path, which is what an
 ``import`` would be if ``.claude/`` were an importable package.
 """
 
@@ -20,6 +22,7 @@ import json
 import shlex
 import subprocess
 import sys
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import NamedTuple
@@ -872,6 +875,7 @@ def test_post_uses_bounded_list_subprocess_and_reports_exit_status(
         OSError("missing"),
         subprocess.SubprocessError("failed"),
         subprocess.TimeoutExpired("notifier", 2.0),
+        ValueError("embedded null byte"),
     ],
 )
 def test_post_suppresses_process_errors(
@@ -997,3 +1001,109 @@ def test_main_keeps_sound_and_zero_exit_after_popup_failure(
     assert notify.main() == 0
     assert raised == [boundary]
     assert played == [Path("/System/Library/Sounds/Funk.aiff")]
+
+
+@pytest.mark.parametrize(
+    "root", ["repo", "./repo", "../x", "--install-extension=evil", "-n", "", "."]
+)
+@pytest.mark.parametrize(
+    "bundle", [None, "com.microsoft.VSCode", "com.apple.Terminal", "-help", ""]
+)
+def test_relative_roots_never_become_click_commands(
+    notify: ModuleType, root: str, bundle: str | None
+) -> None:
+    """Relative roots must activate a valid host or offer no click action, even with Code."""
+    env = {"TERM_PROGRAM": "vscode"}
+    if bundle is not None:
+        env["__CFBundleIdentifier"] = bundle
+    paths = {"terminal-notifier": "/bin/terminal-notifier", "code": "/bin/code"}
+    expected = (
+        ["-activate", bundle] if bundle in ("com.microsoft.VSCode", "com.apple.Terminal") else []
+    )
+    assert notify._click_args(Path(root), env, paths.get) == expected
+    argv = notify.popup_commands("Stop", None, Path(root), env, paths.get)[0][0]
+    assert "-execute" not in argv
+    assert argv[7:] == expected
+
+
+@pytest.mark.parametrize("root", ["/repo", "/tmp/--flag", "/tmp/-n x", "/"])
+def test_absolute_click_targets_remain_one_absolute_argument(notify: ModuleType, root: str) -> None:
+    """Code receives the exact absolute folder as its final word, never an option."""
+    paths = {"terminal-notifier": "/bin/terminal-notifier", "code": "/bin/code"}
+    argv = notify.popup_commands("Stop", None, Path(root), {"TERM_PROGRAM": "vscode"}, paths.get)[
+        0
+    ][0]
+    words = shlex.split(argv[argv.index("-execute") + 1])
+    assert words == ["exec", "/bin/code", root]
+    assert words[-1].startswith("/")
+
+
+@pytest.mark.parametrize(
+    "root", ["repo", "./repo", "../x", "--install-extension=evil", "-n", "", "."]
+)
+def test_popup_absolutizes_root_before_building_commands(
+    notify: ModuleType, monkeypatch: pytest.MonkeyPatch, root: str
+) -> None:
+    """A fake cwd anchors relative roots before either the title or click is built."""
+    roots: list[Path] = []
+
+    def commands(
+        event: str,
+        message: object,
+        project: Path,
+        env: Mapping[str, str],
+        which: Callable[[str], str | None],
+    ) -> list[tuple[list[str], str | None]]:
+        roots.append(project)
+        return []
+
+    monkeypatch.setattr(notify, "project_root", lambda cwd: Path(root))
+    monkeypatch.setattr(notify.os.path.os, "getcwd", lambda: "/fake cwd")
+    monkeypatch.setattr(notify, "popup_commands", commands)
+    notify.popup("Stop", None, "payload cwd")
+    assert roots == [Path("/fake cwd") / root]
+    assert roots[0].is_absolute()
+
+
+def test_filesystem_root_title_names_the_root_in_both_backends(notify: ModuleType) -> None:
+    """The filesystem root must display '/' rather than an empty project name."""
+    attempts = notify.popup_commands(
+        "Stop", None, Path("/"), {}, {"terminal-notifier": "/bin/terminal-notifier"}.get
+    )
+    argv = attempts[0][0]
+    assert argv[argv.index("-title") + 1] == "Claude Code — /"
+    script = attempts[1][0]
+    assert script[script.index("--") + 2] == "Claude Code — /"
+
+
+@pytest.mark.parametrize("entry", ["popup", "main"])
+@pytest.mark.parametrize("notifier_raises", [False, True])
+def test_nul_message_failure_tries_osascript_and_preserves_sound(
+    notify: ModuleType, monkeypatch: pytest.MonkeyPatch, entry: str, notifier_raises: bool
+) -> None:
+    """A failed NUL-bearing post still tries the fallback; main keeps its sound and zero exit."""
+    message = "before\x00after"
+    real_popup = notify.popup
+    stdin_payload(monkeypatch, notify, json.dumps({"hook_event_name": "Stop", "message": message}))
+    monkeypatch.setattr(notify, "popup", real_popup)
+    monkeypatch.setattr(notify, "project_root", lambda cwd: Path("/repo"))
+    monkeypatch.setattr(notify.shutil, "which", {"terminal-notifier": "/bin/terminal-notifier"}.get)
+    calls: list[tuple[list[str], dict[str, object]]] = []
+
+    def run(argv: list[str], **kwargs: object) -> SimpleNamespace:
+        calls.append((argv, kwargs))
+        if argv[0] == "/bin/terminal-notifier" and not notifier_raises:
+            return SimpleNamespace(returncode=1)
+        raise ValueError("embedded null byte")
+
+    monkeypatch.setattr(notify.subprocess, "run", run)
+    played = record_play(monkeypatch, notify)
+    if entry == "main":
+        assert notify.main() == 0
+        assert played == [Path("/System/Library/Sounds/Funk.aiff")]
+    else:
+        assert notify.popup("Stop", message, None) is None
+    assert [argv[0] for argv, _ in calls] == ["/bin/terminal-notifier", "/usr/bin/osascript"]
+    assert calls[0][1]["input"] == message
+    script = calls[1][0]
+    assert script[script.index("--") + 1] == message

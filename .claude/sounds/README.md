@@ -1,9 +1,10 @@
 # sounds/
 
-`notify.wav` — the **fallback** chime for `scripts/notify.py`. The hook plays the host OS's
-own sound, picked by hook event so the two are told apart by ear:
+`notify.wav` — the **fallback** chime for `scripts/notify.py`. The hook sounds only when you
+are needed (a turn that simply finishes is silent) and then plays the host OS's own sound,
+picked by hook event so the two are told apart by ear:
 
-| Platform | `Notification` (Claude is waiting on you) | `Stop` (Claude finished) |
+| Platform | `Notification` (Claude is waiting on you) | `Stop` (Claude asked you a question) |
 |---|---|---|
 | macOS | `/System/Library/Sounds/Glass.aiff` | `/System/Library/Sounds/Funk.aiff` |
 | Windows | `C:\Windows\Media\Windows Notify System Generic.wav` | `C:\Windows\Media\chord.wav` |

@@ -92,7 +92,10 @@ ready stops the debate with exit 3 and a dual review's `agy` half with exit 3. T
 `.claude/rules/boundaries.md`. On Windows, Git Bash must be installed: Claude Code runs
 the hook commands through it.
 
-The attention hook (`notify.py`) plays a native sound on every platform; on macOS it also posts a
+The attention hook (`notify.py`) alerts you only when your input is needed: a permission prompt,
+dialog or other waiting notification, or a reply whose last paragraph asks a question (a sentence
+ending in `?`). A turn that simply finishes is silent, and so are the idle-prompt and other
+informational notifications. An alert is a native sound on every platform; on macOS it also posts a
 popup naming the repo and the event. `terminal-notifier` is optional (`brew install terminal-notifier`,
 then allow its notifications once in System Settings): with it a click brings the repo's window
 forward; without it the built-in `osascript` popup appears, with no click-through.

@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
-"""Attention hook for Claude Code: a native sound, plus a macOS popup, when Claude wants you.
+"""Attention hook for Claude Code: a native sound, plus a macOS popup, when Claude needs you.
 
-Reads a Claude Code hook event as JSON on stdin, plays a sound and, on macOS, posts a popup.
+Reads a Claude Code hook event as JSON on stdin and, only when something is needed from the
+user, plays a sound and, on macOS, posts a popup. A turn that simply finishes is silent.
 Wired to two hook events in ``.claude/settings.json``, and each one gets its *own* native
 sound so the two are told apart by ear:
 
-- ``Notification`` — Claude is waiting on the user (a permission prompt, or the prompt
-  has gone idle). This is the "user action needed" signal: macOS *Glass*, Windows
+- ``Notification`` — Claude is waiting on the user (a permission prompt, a dialog). The
+  informational types in ``SILENT_NOTIFICATION_TYPES`` (the prompt has gone idle, a login
+  succeeded, ...) are silent; an unknown or missing type alerts. macOS *Glass*, Windows
   *Windows Notify System Generic*, Linux freedesktop *message*.
-- ``Stop`` — Claude finished responding; it's the user's turn again: macOS *Funk*,
-  Windows *chord*, Linux freedesktop *complete*.
+- ``Stop`` — Claude's reply ended by asking the user a question; any other reply is
+  silent: macOS *Funk*, Windows *chord*, Linux freedesktop *complete*.
 
 The sounds are played from the paths the OS itself ships them at — nothing from Apple or
 Microsoft is bundled here, because their sound files are not ours to redistribute. Where
@@ -62,6 +64,24 @@ from project_dirs import project_root  # noqa: E402
 NOTIFICATION_EVENT: Final[str] = "Notification"
 STOP_EVENT: Final[str] = "Stop"
 
+#: The ``notification_type`` values that ask nothing of the user. Every other value alerts,
+#: known or not: a spurious ping is cheaper than a session stuck unseen. A tuple, because
+#: its ``in`` also accepts an unhashable value from a malformed payload.
+SILENT_NOTIFICATION_TYPES: Final[tuple[str, ...]] = (
+    "idle_prompt",
+    "auth_success",
+    "agent_completed",
+    "elicitation_complete",
+    "elicitation_response",
+)
+
+#: The blank line(s) between two paragraphs of a reply.
+_PARAGRAPH_BREAK: Final[re.Pattern[str]] = re.compile(r"\n\s*\n")
+
+#: A ``?`` that ends a sentence: closing markdown, quotes or brackets may follow it, then
+#: whitespace or the end of the text — so the ``?`` in a URL's query does not count.
+_QUESTION_END: Final[re.Pattern[str]] = re.compile(r"""\?[*_`"'”’)\]]*(?:\s|$)""")
+
 #: The bundled chime, resolved from *this script's* location so the repo's ``.claude/``
 #: and an installed ``~/.claude/`` each play their own copy — the same
 #: project-first-then-home resolution ``run_hook.py`` applies to the scripts.
@@ -96,11 +116,11 @@ _PLAYERS: Final[dict[str, tuple[str, ...]]] = {
 #: the payload carries no ``message`` of its own.
 _POPUP_SUBTITLES: Final[dict[str, str]] = {
     NOTIFICATION_EVENT: "Needs your attention",
-    STOP_EVENT: "Finished",
+    STOP_EVENT: "Has a question for you",
 }
 _POPUP_BODIES: Final[dict[str, str]] = {
     NOTIFICATION_EVENT: "Claude is waiting for you.",
-    STOP_EVENT: "Claude finished responding; it is your turn.",
+    STOP_EVENT: "Claude asked you a question.",
 }
 #: Fixed leading text, so a title never starts with a character terminal-notifier would
 #: parse as a plist value (``[``, ``(``, ``{``, ``"``) whatever the repo is called.
@@ -129,6 +149,29 @@ _VSCODE_BUNDLE_ID: Final[str] = "com.microsoft.VSCode"
 #: exits 0 without posting, which would also skip the fallback) or parsed as a plist
 #: (``[``, ``(``, ``{``, ``"``). Anything else counts as no bundle id.
 _BUNDLE_ID_PATTERN: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,254}")
+
+
+def needs_user(payload: Mapping[str, object]) -> bool:
+    """Decide whether one hook event needs something from the user.
+
+    Args:
+        payload: The parsed hook payload.
+
+    Returns:
+        For ``Stop``, True only when the last paragraph of ``last_assistant_message`` asks
+        a question; a missing or non-text message is False. For ``Notification``, False
+        only for a type in ``SILENT_NOTIFICATION_TYPES``. True for any other event.
+    """
+    event = payload.get("hook_event_name")
+    if event == STOP_EVENT:
+        reply = payload.get("last_assistant_message")
+        if not isinstance(reply, str):
+            return False
+        last_paragraph = _PARAGRAPH_BREAK.split(reply.strip())[-1]
+        return _QUESTION_END.search(last_paragraph) is not None
+    if event == NOTIFICATION_EVENT:
+        return payload.get("notification_type") not in SILENT_NOTIFICATION_TYPES
+    return True
 
 
 def select_sound(platform: str, event: str, exists: Callable[[Path], bool]) -> Path:
@@ -323,7 +366,9 @@ def _post(argv: list[str], stdin_text: str | None) -> bool:
 
 
 def popup(event: str, message: object, cwd: object) -> None:
-    """Post the macOS popup for one hook event, best-effort.
+    """Post the macOS popup for one hook event that needs the user, best-effort.
+
+    The caller has already decided, with ``needs_user``, that the event deserves one.
 
     Tries each attempt from ``popup_commands`` in order and stops at the first that
     succeeds, so a missing or failed terminal-notifier falls back to osascript. Each
@@ -347,7 +392,10 @@ def popup(event: str, message: object, cwd: object) -> None:
 
 
 def main() -> int:
-    """Entry point: read the hook payload, post the macOS popup, and play the event's sound.
+    """Entry point: read the hook payload and, when the user is needed, alert them.
+
+    An alert is the macOS popup, then the event's sound. An event that needs nothing from
+    the user (``needs_user``) gets neither.
 
     A payload that is not a hook invocation at all — garbled, empty, or a stdin that
     cannot be read — stays silent; one without a usable ``hook_event_name`` falls back to
@@ -363,6 +411,8 @@ def main() -> int:
         return 0
 
     payload = data if isinstance(data, dict) else {}
+    if not needs_user(payload):
+        return 0
     name = payload.get("hook_event_name")
     event = name if isinstance(name, str) else NOTIFICATION_EVENT
     if sys.platform == "darwin":

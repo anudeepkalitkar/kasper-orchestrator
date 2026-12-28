@@ -239,6 +239,163 @@ def stdin_payload(
 
 
 # --------------------------------------------------------------------------------------
+# needs_user — only questions and actionable notifications deserve attention
+# --------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("reply", "expected"),
+    [
+        ("Proceed?", True),
+        ("Done.\n\nProceed?", True),
+        ("Proceed? I need your answer.", True),
+        ("Proceed?\nI need your answer.", True),
+        ("Done.", False),
+        ("Proceed?\n\nDone.", False),
+        ("Proceed?\n \t\nDone.", False),
+        ("Proceed?\r\n\r\nDone.", False),
+        ("Done.\r\n\r\nProceed?", True),
+        ("See https://example.test/?x=1", False),
+        ("See https://example.test/?x=1 for details.", False),
+        ("See https://example.test/?x=1. Proceed?", True),
+        ("Done.\n\nProceed?\n\n  ", True),
+        ("", False),
+        (" \n\t", False),
+        (None, False),
+        (42, False),
+        (False, False),
+        (["Proceed?"], False),
+        ({"question": "Proceed?"}, False),
+    ],
+)
+def test_stop_needs_a_question_in_its_last_paragraph(
+    notify: ModuleType, reply: object, expected: bool
+) -> None:
+    """Only sentence-ending questions in the final paragraph ask for human input."""
+    assert (
+        notify.needs_user({"hook_event_name": "Stop", "last_assistant_message": reply}) is expected
+    )
+
+
+@pytest.mark.parametrize(
+    "closing", ["*", "**", "_", "__", "`", '"', "'", "”", "’", ")", "]", "**”)]"]
+)
+@pytest.mark.parametrize("following", ["", " Next sentence.", "\nNext line."])
+def test_stop_question_accepts_closing_formatting_before_a_sentence_boundary(
+    notify: ModuleType, closing: str, following: str
+) -> None:
+    """Closing markdown, quotes and brackets do not hide a question from the hook."""
+    reply = f"Proceed?{closing}{following}"
+    assert notify.needs_user({"hook_event_name": "Stop", "last_assistant_message": reply}) is True
+
+
+def test_stop_without_an_assistant_message_is_silent(notify: ModuleType) -> None:
+    """The popup message is not a substitute for the missing assistant reply."""
+    assert notify.needs_user({"hook_event_name": "Stop", "message": "Proceed?"}) is False
+
+
+@pytest.mark.parametrize(
+    ("notification_type", "expected"),
+    [
+        ("idle_prompt", False),
+        ("auth_success", False),
+        ("agent_completed", False),
+        ("elicitation_complete", False),
+        ("elicitation_response", False),
+        ("permission_prompt", True),
+        ("elicitation_dialog", True),
+        ("future_type", True),
+        ("", True),
+        (None, True),
+        (42, True),
+        (["idle_prompt"], True),
+        ({"type": "idle_prompt"}, True),
+    ],
+)
+def test_only_informational_notification_types_are_silent(
+    notify: ModuleType, notification_type: object, expected: bool
+) -> None:
+    """Unknown and malformed types must alert so a request cannot get stuck unseen."""
+    payload = {"hook_event_name": "Notification", "notification_type": notification_type}
+    assert notify.needs_user(payload) is expected
+
+
+def test_notification_without_a_type_needs_the_user(notify: ModuleType) -> None:
+    """Older payloads without a type retain their attention signal."""
+    assert notify.needs_user({"hook_event_name": "Notification"}) is True
+
+
+def test_unknown_event_needs_the_user(notify: ModuleType) -> None:
+    """Notification-only suppression must not silence another hook event."""
+    assert (
+        notify.needs_user({"hook_event_name": "FutureEvent", "notification_type": "idle_prompt"})
+        is True
+    )
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"hook_event_name": "Stop", "last_assistant_message": "Done.", "message": "Proceed?"},
+        {"hook_event_name": "Stop"},
+        {"hook_event_name": "Notification", "notification_type": "idle_prompt"},
+        {"hook_event_name": "Notification", "notification_type": "auth_success"},
+        {"hook_event_name": "Notification", "notification_type": "agent_completed"},
+        {"hook_event_name": "Notification", "notification_type": "elicitation_complete"},
+        {"hook_event_name": "Notification", "notification_type": "elicitation_response"},
+    ],
+)
+def test_main_is_silent_when_no_human_input_is_needed(
+    notify: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    payload: dict[str, object],
+) -> None:
+    """Informational events return zero without a popup, sound, stdout or stderr."""
+    stdin_payload(monkeypatch, notify, json.dumps(payload))
+    posted: list[tuple[object, ...]] = []
+    monkeypatch.setattr(notify, "popup", lambda *args: posted.append(args))
+    played = record_play(monkeypatch, notify)
+
+    assert notify.main() == 0
+    assert posted == []
+    assert played == []
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == ""
+
+
+@pytest.mark.parametrize(
+    ("payload", "sound"),
+    [
+        (
+            {"hook_event_name": "Stop", "last_assistant_message": "Proceed?"},
+            "/System/Library/Sounds/Funk.aiff",
+        ),
+        (
+            {"hook_event_name": "Notification", "notification_type": "permission_prompt"},
+            "/System/Library/Sounds/Glass.aiff",
+        ),
+    ],
+)
+def test_main_posts_and_plays_when_human_input_is_needed(
+    notify: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    payload: dict[str, object],
+    sound: str,
+) -> None:
+    """Questions and permission requests still produce both attention signals on macOS."""
+    stdin_payload(monkeypatch, notify, json.dumps(payload))
+    posted: list[tuple[object, ...]] = []
+    monkeypatch.setattr(notify, "popup", lambda *args: posted.append(args))
+    played = record_play(monkeypatch, notify)
+
+    assert notify.main() == 0
+    assert posted == [(payload["hook_event_name"], None, None)]
+    assert played == [Path(sound)]
+
+
+# --------------------------------------------------------------------------------------
 # select_sound — the mapping table
 # --------------------------------------------------------------------------------------
 
@@ -542,7 +699,13 @@ def test_a_valid_payload_is_routed_by_its_hook_event_name(
     notify: ModuleType, monkeypatch: pytest.MonkeyPatch, event: str, expected: str
 ) -> None:
     """The two wired events are told apart by ear, so they must not resolve alike."""
-    stdin_payload(monkeypatch, notify, f'{{"hook_event_name": "{event}", "message": "hi"}}')
+    stdin_payload(
+        monkeypatch,
+        notify,
+        json.dumps(
+            {"hook_event_name": event, "message": "hi", "last_assistant_message": "Proceed?"}
+        ),
+    )
     played = record_play(monkeypatch, notify)
 
     assert notify.main() == 0
@@ -561,7 +724,12 @@ def test_main_asks_for_the_host_platforms_sound_not_this_developers(
 ) -> None:
     """``main`` passes the *running* ``sys.platform`` through — a hardcoded one would pass
     every macOS test and still play the wrong file on Linux and Windows."""
-    stdin_payload(monkeypatch, notify, f'{{"hook_event_name": "{event}"}}', platform=platform)
+    stdin_payload(
+        monkeypatch,
+        notify,
+        json.dumps({"hook_event_name": event, "last_assistant_message": "Proceed?"}),
+        platform=platform,
+    )
     played = record_play(monkeypatch, notify)
 
     assert notify.main() == 0
@@ -587,7 +755,12 @@ def test_main_falls_back_to_the_bundled_wav_when_the_native_file_is_absent(
     notify: ModuleType, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """``main`` supplies a real existence check: a stripped host gets the bundled WAV."""
-    stdin_payload(monkeypatch, notify, '{"hook_event_name": "Stop"}', files_exist=False)
+    stdin_payload(
+        monkeypatch,
+        notify,
+        '{"hook_event_name": "Stop", "last_assistant_message": "Proceed?"}',
+        files_exist=False,
+    )
     played = record_play(monkeypatch, notify)
 
     assert notify.main() == 0
@@ -629,7 +802,7 @@ def test_main_returns_zero_even_when_playing_raises(
     ("event", "subtitle", "fallback"),
     [
         ("Notification", "Needs your attention", "Claude is waiting for you."),
-        ("Stop", "Finished", "Claude finished responding; it is your turn."),
+        ("Stop", "Has a question for you", "Claude asked you a question."),
         ("unknown", "Needs your attention", "Claude is waiting for you."),
     ],
 )
@@ -751,7 +924,7 @@ def test_rejected_bundle_ids_have_no_click_action(
         "-title",
         "Claude Code — repo",
         "-subtitle",
-        "Finished",
+        "Has a question for you",
         "-group",
         "claude-code:Stop:/repo",
     ]
@@ -935,7 +1108,7 @@ def test_popup_resolves_repo_and_falls_back_only_when_needed(
             "-title",
             "Claude Code — Actual Repo",
             "-subtitle",
-            "Finished",
+            "Has a question for you",
             "-group",
             "claude-code:Stop:/projects/Actual Repo",
             "-activate",
@@ -944,7 +1117,11 @@ def test_popup_resolves_repo_and_falls_back_only_when_needed(
         assert calls[0][1]["input"] == "done"
     if expected[-1] == "/usr/bin/osascript":
         argv = calls[-1][0]
-        assert argv[argv.index("--") + 1 :] == ["done", "Claude Code — Actual Repo", "Finished"]
+        assert argv[argv.index("--") + 1 :] == [
+            "done",
+            "Claude Code — Actual Repo",
+            "Has a question for you",
+        ]
 
 
 @pytest.mark.parametrize("event", ["Notification", "Stop"])
@@ -960,6 +1137,7 @@ def test_main_posts_payload_before_sound_only_on_macos(
             {
                 "hook_event_name": event,
                 "message": "permission",
+                "last_assistant_message": "Proceed?",
                 "cwd": "/repo/subdir",
             }
         ),
@@ -986,7 +1164,9 @@ def test_main_keeps_sound_and_zero_exit_after_popup_failure(
 ) -> None:
     """Even unexpected posting exceptions cannot prevent sound or break the hook exit status."""
     real_popup = notify.popup
-    stdin_payload(monkeypatch, notify, '{"hook_event_name": "Stop"}')
+    stdin_payload(
+        monkeypatch, notify, '{"hook_event_name": "Stop", "last_assistant_message": "Proceed?"}'
+    )
     monkeypatch.setattr(notify, "popup", real_popup)
     monkeypatch.setattr(notify, "project_root", lambda cwd: Path("/repo"))
     monkeypatch.setattr(notify.shutil, "which", lambda name: None)
@@ -1084,7 +1264,13 @@ def test_nul_message_failure_tries_osascript_and_preserves_sound(
     """A failed NUL-bearing post still tries the fallback; main keeps its sound and zero exit."""
     message = "before\x00after"
     real_popup = notify.popup
-    stdin_payload(monkeypatch, notify, json.dumps({"hook_event_name": "Stop", "message": message}))
+    stdin_payload(
+        monkeypatch,
+        notify,
+        json.dumps(
+            {"hook_event_name": "Stop", "message": message, "last_assistant_message": "Proceed?"}
+        ),
+    )
     monkeypatch.setattr(notify, "popup", real_popup)
     monkeypatch.setattr(notify, "project_root", lambda cwd: Path("/repo"))
     monkeypatch.setattr(notify.shutil, "which", {"terminal-notifier": "/bin/terminal-notifier"}.get)

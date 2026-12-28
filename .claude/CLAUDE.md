@@ -137,10 +137,14 @@ the project's own `.claude/scripts/<name>.py` runs instead only in the source re
 - PostToolUse on Bash → [permission_recorder.py](scripts/permission_recorder.py)
   (approved commands become grants — validated, junk-proof); on Edit/Write →
   [autoformat.py](scripts/autoformat.py) (ruff format).
-- Notification/Stop → [notify.py](scripts/notify.py) (a native system sound per
-  event — macOS Glass/Funk, the Windows and freedesktop equivalents — with the bundled
-  `notify.wav` as the fallback; on macOS also a popup naming the repo and event, via optional
-  `terminal-notifier` (click opens the repo's window) or the built-in `osascript` fallback). Stop → [overnight.py](scripts/overnight.py) (keeps a session
+- Notification/Stop → [notify.py](scripts/notify.py) (alerts only when the human is needed:
+  on Stop, only when the last paragraph of the final reply has a sentence ending in `?`; on
+  Notification, for every type — unknown or missing included — except `idle_prompt`,
+  `auth_success`, `agent_completed`, `elicitation_complete` and `elicitation_response`. An
+  alert is a native system sound — macOS Glass for Notification and Funk for Stop, the Windows
+  and freedesktop equivalents, the bundled `notify.wav` as the fallback — and on macOS also a
+  popup naming the repo and event, via optional `terminal-notifier` (click opens the repo's
+  window) or the built-in `osascript` fallback). Stop → [overnight.py](scripts/overnight.py) (keeps a session
   that ran `/overnight on` working through the backlog; silent otherwise).
 - Command helpers: [git_checkpoint.py](scripts/git_checkpoint.py) (backs
   `/checkpoint`) · [new_task.py](scripts/new_task.py) (backs `/new-task`). Beside them,
